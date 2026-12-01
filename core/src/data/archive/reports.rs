@@ -3,16 +3,15 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Params};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::{audits, max_seq, status_counts};
-use crate::archive::{new_id, pick, Attempt, Audit, MorningJob, REPORT_CURSOR};
+use super::audits;
+use crate::archive::{new_id, pick, ReportJob};
 use crate::data::{kv, rows};
 use crate::{time, Error, Result};
 
 pub(crate) const SECTIONS: [&str; 4] = ["tasks", "delta", "suggestions", "batch_summaries"];
-pub(crate) const REPORT_LIMIT: usize = 60;
 const REPORTS_REVISION: &str = "reports_revision";
 
 /// The fields a report keeps of one section row.
@@ -56,13 +55,6 @@ fn key_of<'a>(section: &str, v: &'a Value) -> Option<&'a str> {
     v.as_str().filter(|k| k.starts_with(&format!("{section}:")) && k.len() == section.len() + 65)
 }
 
-/// The item keys of a section in a stored or unstored report.
-fn keys(report: &Value, section: &str) -> Vec<String> {
-    let rows = report[section].as_array().into_iter().flatten();
-    rows.map(|row| key_of(section, row).map_or_else(|| item_key(section, &display_row(section, row)), String::from))
-        .collect()
-}
-
 /// Report bodies selected by `tail`.
 pub(super) fn bodies(conn: &Connection, tail: &str, p: impl Params) -> Result<Vec<Value>> {
     let texts: Vec<String> = rows::column(conn, &format!("SELECT body FROM reports {tail}"), p)?;
@@ -75,15 +67,7 @@ pub(crate) fn reports(conn: &Connection) -> Result<Vec<Value>> {
     bodies(conn, "ORDER BY seq DESC", [])
 }
 
-/// The top-level `keys` of the report bodies selected by `tail`, read
-/// without parsing whole bodies; an absent key reads as null.
-fn report_fields(conn: &Connection, keys: &[&str], tail: &str) -> Result<Vec<Value>> {
-    let fields: Vec<String> = keys.iter().map(|k| format!("'{k}', body -> '$.{k}'")).collect();
-    let sql = format!("SELECT json_object({}) FROM reports {tail}", fields.join(", "));
-    let texts: Vec<String> = rows::column(conn, &sql, [])?;
-    texts.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
-}
-
+#[cfg(test)]
 pub(crate) fn first_report(conn: &Connection) -> Result<Option<Value>> {
     Ok(bodies(conn, "ORDER BY seq DESC LIMIT 1", [])?.pop())
 }
@@ -115,26 +99,25 @@ pub(crate) fn put_report(conn: &Connection, report: &Value) -> Result<Value> {
     Ok(body)
 }
 
-/// Keep [`REPORT_LIMIT`] reports. When the report that is the latest
-/// outcome would fall off, keep it as the oldest instead. Drops display
-/// items no report cites.
-pub(crate) fn truncate(conn: &Connection) -> Result<()> {
-    let keep = outcome(conn)?.filter(|o| o.kind == "report").map(|o| o.id);
-    let ids: Vec<String> = rows::column(conn, "SELECT id FROM reports ORDER BY seq DESC", [])?;
-    if ids.len() > REPORT_LIMIT {
-        let kept: Vec<&String> = match keep.and_then(|k| ids.iter().position(|id| *id == k)) {
-            Some(p) if p >= REPORT_LIMIT => ids[..REPORT_LIMIT - 1].iter().chain([&ids[p]]).collect(),
-            _ => ids[..REPORT_LIMIT].iter().collect(),
-        };
-        conn.execute("DELETE FROM reports WHERE id NOT IN (SELECT value FROM json_each(?1))", [json!(kept).to_string()])?;
-        kv::set(conn, REPORTS_REVISION, &new_id())?;
+pub(crate) fn truncate(conn: &Connection, cutoff: i64) -> Result<()> {
+    if conn.execute(
+        "DELETE FROM reports WHERE time<?1 AND coalesce(body ->> '$.summary_status','')<>'pending'",
+        [cutoff],
+    )? == 0
+    {
+        return Ok(());
     }
+    after_report_removal(conn)
+}
+
+pub(super) fn after_report_removal(conn: &Connection) -> Result<()> {
+    kv::set(conn, REPORTS_REVISION, &new_id())?;
     conn.execute(
         "DELETE FROM report_items WHERE key NOT IN (
-            SELECT j.value FROM reports r, json_each(r.body, '$.tasks') j
-            UNION SELECT j.value FROM reports r, json_each(r.body, '$.delta') j
-            UNION SELECT j.value FROM reports r, json_each(r.body, '$.suggestions') j
-            UNION SELECT j.value FROM reports r, json_each(r.body, '$.batch_summaries') j)",
+        SELECT item FROM report_rows UNION SELECT j.value FROM reports r,json_each(r.body,'$.tasks') j
+        UNION SELECT j.value FROM reports r,json_each(r.body,'$.delta') j
+        UNION SELECT j.value FROM reports r,json_each(r.body,'$.suggestions') j
+        UNION SELECT j.value FROM reports r,json_each(r.body,'$.batch_summaries') j)",
         [],
     )?;
     Ok(())
@@ -142,7 +125,25 @@ pub(crate) fn truncate(conn: &Connection) -> Result<()> {
 
 /// Display rows `[start, end)` of a section; a missing item reads as
 /// `{unavailable:true}`.
-pub(super) fn section_rows(conn: &Connection, report: &Value, section: &str, start: usize, end: usize) -> Result<Vec<Value>> {
+pub(super) fn section_rows(
+    conn: &Connection,
+    report: &Value,
+    section: &str,
+    start: usize,
+    end: usize,
+) -> Result<Vec<Value>> {
+    if report.get("since").is_some() {
+        let sql="SELECT coalesce(i.row,'{\"unavailable\":true}') FROM report_rows r LEFT JOIN report_items i ON i.key=r.item
+            WHERE r.report_id=?1 AND r.section=?2 ORDER BY position LIMIT ?3 OFFSET ?4";
+        return rows::column::<String>(
+            conn,
+            sql,
+            params![report["id"].as_str(), section, (end - start) as i64, start as i64],
+        )?
+        .iter()
+        .map(|s| Ok(serde_json::from_str(s)?))
+        .collect();
+    }
     let mut out = Vec::new();
     for row in report[section].as_array().into_iter().flatten().take(end).skip(start) {
         out.push(match key_of(section, row) {
@@ -161,7 +162,14 @@ pub(crate) fn reports_revision(conn: &Connection) -> Result<String> {
     Ok(kv::get::<String>(conn, REPORTS_REVISION)?.unwrap_or_default())
 }
 
-/// The most recent finished archive, report or morning report.
+pub(super) fn require_report(conn: &Connection, id: &str) -> Result<()> {
+    if !conn.prepare_cached("SELECT 1 FROM reports WHERE id=?1")?.exists([id])? {
+        crate::bail!("报表已删除");
+    }
+    Ok(())
+}
+
+/// The most recent finished archive, manual report or scheduled report.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Outcome {
     pub kind: &'static str,
@@ -174,65 +182,31 @@ pub(crate) struct Outcome {
 
 /// Later `finished` wins; at the same time a success wins.
 pub(crate) fn outcome(conn: &Connection) -> Result<Option<Outcome>> {
-    const DONE: &str = "WHERE status IN ('succeeded', 'failed') ORDER BY seq";
-    let mut all = Vec::new();
-    for a in rows::all::<Attempt>(conn, &format!("SELECT * FROM archive_attempts {DONE}"), [])? {
-        let finished = a.finished.max(a.started).max(a.created);
-        all.push(Outcome {
-            kind: "archive",
-            finished,
-            id: a.id,
-            label: "归档".into(),
-            status: a.status,
-            error: a.error,
-        });
-    }
-    let keys = [
-        "id",
-        "label",
-        "summary_status",
-        "attempt_id",
-        "remaining_events",
-        "archive_complete",
-        "finished",
-        "time",
-        "summary_error",
-    ];
-    for r in report_fields(conn, &keys, "ORDER BY seq")? {
-        let status = match r["summary_status"].as_str() {
-            Some("done" | "reused" | "fallback") => "succeeded",
-            Some("failed" | "interrupted") => "failed",
-            _ => continue,
-        };
-        if r["attempt_id"].as_str().is_some_and(|id| !id.is_empty())
-            || r["remaining_events"].as_u64().unwrap_or(0) > 0
-            || r["archive_complete"] == false
-        {
-            continue;
-        }
-        all.push(Outcome {
-            kind: "report",
-            id: r["id"].as_str().unwrap_or("").into(),
-            label: r["label"].as_str().unwrap_or("报表").into(),
-            status: status.into(),
-            finished: r["finished"].as_i64().filter(|t| *t > 0).unwrap_or_else(|| r["time"].as_i64().unwrap_or(0)),
-            error: r["summary_error"].as_str().unwrap_or("").into(),
-        });
-    }
-    for j in rows::all::<MorningJob>(conn, &format!("SELECT * FROM morning_jobs {DONE}"), [])? {
-        // A job without a completion time sorts at the start of its day.
-        let finished = if j.finished > 0 { j.finished } else { time::day_start(&j.business_day).unwrap_or(0) };
-        all.push(Outcome {
-            kind: "morning",
-            id: j.id,
-            label: "早报".into(),
-            status: j.status,
-            finished,
-            error: j.error,
-        });
-    }
-    // Of equal candidates the last one wins.
-    Ok(all.into_iter().max_by_key(|o| (o.finished, o.status == "succeeded")))
+    let sql = "SELECT kind,id,label,status,finished,error FROM (
+        SELECT 0 AS kind,id,'归档' AS label,status,max(finished,started,created) AS finished,error,seq
+        FROM archive_attempts WHERE status IN ('succeeded','failed')
+        UNION ALL SELECT 1,id,coalesce(body ->> '$.label','报表'),
+            CASE WHEN body ->> '$.summary_status' IN ('failed','interrupted') THEN 'failed' ELSE 'succeeded' END,
+            CASE WHEN body ->> '$.finished'>0 THEN body ->> '$.finished' ELSE time END,
+            coalesce(body ->> '$.summary_error',''),seq FROM reports WHERE archive=0
+            AND body ->> '$.summary_status' IN ('done','reused','fallback','failed','interrupted')
+            AND coalesce(body ->> '$.remaining_events',0)=0 AND coalesce(body ->> '$.archive_complete',1)<>0
+        UNION ALL SELECT 2,id,label,status,CASE WHEN finished>0 THEN finished
+            ELSE coalesce(unixepoch(business_day,'-8 hours')*1000,0) END,error,seq
+            FROM report_jobs WHERE status IN ('succeeded','failed')
+        ) ORDER BY finished DESC,(status='succeeded') DESC,kind DESC,seq DESC LIMIT 1";
+    Ok(conn
+        .query_row(sql, [], |r| {
+            Ok(Outcome {
+                kind: ["archive", "report", "scheduled_report"][r.get::<_, i64>(0)? as usize],
+                id: r.get(1)?,
+                label: r.get(2)?,
+                status: r.get(3)?,
+                finished: r.get(4)?,
+                error: r.get(5)?,
+            })
+        })
+        .optional()?)
 }
 
 /// A completion time that sorts after the current outcome, so a new result
@@ -249,6 +223,12 @@ fn summary(report: &Value) -> Value {
             "id",
             "label",
             "date",
+            "since",
+            "until",
+            "source_id",
+            "history_since",
+            "detail_since",
+            "attempt_id",
             "time",
             "ai_summary",
             "summary_status",
@@ -268,26 +248,12 @@ fn summary(report: &Value) -> Value {
         ("suggestions", "suggestion_count"),
         ("batch_summaries", "batch_count"),
     ] {
-        out[count] = json!(report[field].as_array().map_or(0, Vec::len));
+        out[count] = report.get(count).cloned().unwrap_or_else(|| json!(report[field].as_array().map_or(0, Vec::len)));
     }
     out["status_counts"] = report["status_counts"].clone();
     out["previous_report"] = pick(&report["previous_report"], &["time"]);
     out["learning"] = pick(&report["learning"], &["message", "skipped"]);
     out
-}
-
-/// `reports` of the snapshot: the newest in summary form, the rest as
-/// catalogue rows (only the newest report is shown open).
-pub(crate) fn catalog(conn: &Connection) -> Result<Vec<Value>> {
-    let mut out: Vec<Value> = first_report(conn)?.iter().map(summary).collect();
-    let sql =
-        "SELECT body -> '$.label' AS label, body -> '$.date' AS date, body -> '$.time' AS time, body -> '$.id' AS id
-         FROM reports ORDER BY seq DESC LIMIT -1 OFFSET 1";
-    for mut item in rows::objects(conn, sql, [], &json!({"label": null, "date": null, "time": null, "id": null}))? {
-        item.as_object_mut().unwrap().retain(|k, v| k == "id" || !v.is_null());
-        out.push(item);
-    }
-    Ok(out)
 }
 
 /// `report_detail {id, revision, section, offset, limit}`.
@@ -305,71 +271,159 @@ pub(super) fn detail(conn: &Connection, p: &Value) -> Result<Value> {
     if !SECTIONS.contains(&section) {
         crate::bail!("未知报表明细");
     }
-    let len = report[section].as_array().map_or(0, Vec::len);
+    let len = if report.get("since").is_some() {
+        conn.query_row(
+            "SELECT count(*) FROM report_rows WHERE report_id=?1 AND section=?2",
+            params![id, section],
+            |r| r.get::<_, i64>(0),
+        )? as usize
+    } else {
+        report[section].as_array().map_or(0, Vec::len)
+    };
     // The first batch summary repeats `ai_summary`.
     let total = if section == "batch_summaries" { len.saturating_sub(1) } else { len };
     let offset = p["offset"].as_u64().unwrap_or(0).min(total as u64) as usize;
     let end = offset.saturating_add(p["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize).min(total);
-    let rows = section_rows(conn, &report, section, offset, end).map_err(|e| Error(format!("报表明细读取失败：{e}")))?;
+    let rows =
+        section_rows(conn, &report, section, offset, end).map_err(|e| Error(format!("报表明细读取失败：{e}")))?;
     Ok(json!({"revision": revision, "rows": rows, "total": total, "offset": offset, "next_offset": end}))
 }
 
-/// The archive's commit row orders task changes made in the same millisecond.
-pub(crate) fn prepare(conn: &Connection, label: &str, at: i64) -> Result<Value> {
-    let oldest = at - 7 * time::DAY;
-    let until = max_seq(conn)?;
-    let (finished, archive_seq): (i64, i64) = conn.query_row(
-        "SELECT coalesce(max(x.time), max(a.finished), 0), coalesce(max(x.seq), ?2)
-         FROM (SELECT finished, report_id FROM archive_attempts WHERE status = 'succeeded' AND finished >= ?1
-               ORDER BY finished DESC LIMIT 1) a
-         LEFT JOIN task_audit x ON x.task_id = '' AND x.time >= ?1 AND x.kind IN ('archive_commit', 'archive_reuse')
-           AND json_extract(x.after, '$.report') = a.report_id",
-        params![oldest, until],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let scope = format!(
-        "merged_into = '' AND generation = '' AND
-         (archived = 0 OR archived_at >= {oldest} AND (archived_at, (SELECT max(seq) FROM task_audit x
-            WHERE x.task_id = tasks.id AND x.kind IN ('manual_archive', 'archive_item'))) > ({finished}, {archive_seq}))"
-    );
-    let reported = kv::get_i64(conn, REPORT_CURSOR)?;
-    let delta = audits(
-        conn,
-        &format!(
-            "seq > {reported} AND time >= {oldest} AND (time, seq) > ({finished}, {archive_seq})
-             AND task_id IN (SELECT id FROM tasks WHERE {scope}) ORDER BY seq"
-        ),
-    )?;
-    let previous = first_report(conn)?;
-    let mut r = json!({
-        "id": new_id(),
-        "previous_report": previous.as_ref().map(|p| json!({"id": p["id"], "time": p["time"], "label": p["label"]})),
-        "delta": delta.iter().map(Audit::change).collect::<Vec<_>>(),
-        "audit_until": until,
-        "suggestions": crate::data::rules::list(conn)?,
-        "time": at,
-        "label": label,
-        "date": time::date_from(at),
-        "data_until": kv::get_i64(conn, "last_scan")?,
-        "pending_analysis": crate::data::analysis::unanalyzed(conn)?,
-        "tasks": crate::data::tasks::list(conn, &scope)?.iter().map(|t| t.payload()).collect::<Vec<_>>(),
-        "status_counts": status_counts(conn)?,
-    });
-    let reuse = previous.filter(|old| {
-        delta.is_empty()
-            && keys(old, "tasks") == keys(&r, "tasks")
-            && keys(old, "suggestions") == keys(&r, "suggestions")
-            && old["ai_summary"].is_object()
-    });
-    if let Some(old) = reuse {
-        r["ai_summary"] = old["ai_summary"].clone();
-        r["summary_status"] = json!("reused");
-        r["finished"] = json!(next_finished(conn, at)?);
-        kv::set(conn, REPORT_CURSOR, &r["audit_until"])?;
-    } else {
-        r["summary_status"] = json!("pending");
-    }
+fn freeze_row(conn: &Connection, id: &str, section: &str, position: i64, shown: &Value, input: &Value) -> Result<()> {
+    let value = display_row(section, shown);
+    let key = item_key(section, &value);
+    conn.prepare_cached("INSERT OR IGNORE INTO report_items(key,row) VALUES(?1,?2)")?
+        .execute(params![key, value.to_string()])?;
+    conn.prepare_cached("INSERT INTO report_rows(report_id,section,position,item,input) VALUES(?1,?2,?3,?4,?5)")?
+        .execute(params![id, section, position, key, input.to_string()])?;
+    Ok(())
+}
+
+pub(crate) fn prepare(conn: &Connection, job: &ReportJob, at: i64, details: u32, results: u32) -> Result<Value> {
+    let (since, until) = (job.since, job.until);
+    let id = new_id();
+    let mut r = json!({"id":id,"time":at,"date":time::date_from(at),"label":job.label,"source_id":job.source_id,
+        "since":since,"until":until,"summary_status":"pending","detail_since":at-i64::from(details)*time::DAY,
+        "history_since":crate::data::retention::load(conn)?["records"]["last"].as_i64().map_or(0,|last|last+1).max(at-i64::from(results)*time::DAY),
+        "task_count":0,"delta_count":0,"status_counts":{}});
     put_report(conn, &r)?;
-    truncate(conn)?;
+    let mut number = 0;
+    let mut pos = 0;
+    let mut counts = Map::new();
+    loop {
+        let page = crate::data::tasks::select(
+            conn,
+            "created<?1 AND number>?2 AND (archived=0 OR archived_at>=?3 OR updated>=?3) ORDER BY number LIMIT 64",
+            params![until, number, since],
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        for task in page {
+            number = task.number;
+            let value = if task.updated < until {
+                task.payload()
+            } else {
+                let history = |column: &str, order: &str, when: &str| -> Result<Option<String>> {
+                    let sql = format!(
+                        "SELECT {column} FROM audit_history WHERE time{when}?2 AND {column} IS NOT NULL AND
+                        (task_id=?1 OR (kind IN ('merge','undo') AND EXISTS (
+                         SELECT 1 FROM json_each(CASE WHEN json_type({column})='array' THEN {column} ELSE '[]' END)
+                         WHERE value ->> '$.id'=?1))) ORDER BY time {order},seq {order} LIMIT 1"
+                    );
+                    Ok(conn.prepare_cached(&sql)?.query_row(params![task.id, until], |r| r.get(0)).optional()?)
+                };
+                let old = match history("after", "DESC", "<")? {
+                    Some(v) => Some(v),
+                    None => history("before", "ASC", ">=")?,
+                };
+                let Some(old) = old else { continue };
+                let v: Value = serde_json::from_str(&old)?;
+                let v = v.as_array().and_then(|a| a.iter().find(|t| t["id"] == task.id)).unwrap_or(&v);
+                if v["id"] != task.id || v["created"].as_i64().is_some_and(|t| t >= until) {
+                    continue;
+                }
+                v.clone()
+            };
+            if value["merged_into"].as_str().is_some_and(|s| !s.is_empty())
+                || value["generation"].as_str().is_some_and(|s| !s.is_empty())
+                || (value["archived"] == true && value["archived_at"].as_i64().is_some_and(|v| v < since))
+            {
+                continue;
+            }
+            let status = value["status"].as_str().unwrap_or("");
+            counts.insert(status.to_owned(), json!(counts.get(status).and_then(Value::as_i64).unwrap_or(0) + 1));
+            freeze_row(conn, &id, "tasks", pos, &value, &crate::archive::task_brief(&value))?;
+            pos += 1;
+        }
+    }
+    r["task_count"] = json!(pos);
+    let mut cursor = 0;
+    loop {
+        let page = audits(
+            conn,
+            &format!("task_id<>'' AND seq>{cursor} AND time>={since} AND time<{until} ORDER BY seq LIMIT 64"),
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        for a in page {
+            cursor = a.seq;
+            let change = a.change();
+            let mut event = crate::archive::event(&change);
+            if let Some(title) = a.after.get("title").or_else(|| a.before.get("title")) {
+                event["task_title"] = title.clone();
+            }
+            freeze_row(conn, &id, "delta", pos, &change, &event)?;
+            pos += 1;
+        }
+    }
+    r["delta_count"] = json!(pos - r["task_count"].as_i64().unwrap());
+    r["status_counts"] = json!(counts);
+    put_report(conn, &r)?;
     Ok(r)
+}
+
+pub(crate) fn query(conn: &Connection, p: &Value) -> Result<Value> {
+    let archive = p["archive"] == true;
+    let since = p["from"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| time::day_start(s).ok_or("起始日期无效"))
+        .transpose()?
+        .unwrap_or(0);
+    let until = p["to"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| time::day_start(s).map(|t| t + time::DAY).ok_or("结束日期无效"))
+        .transpose()?
+        .unwrap_or(i64::MAX);
+    if since >= until {
+        crate::bail!("起始日期不能晚于结束日期");
+    }
+    let source = p["source"].as_str();
+    let needle = p["query"].as_str().unwrap_or("").trim().to_lowercase();
+    let offset = p["offset"].as_i64().unwrap_or(0).max(0);
+    let sql = "SELECT id,time,body ->> '$.date' AS date,body ->> '$.label' AS label FROM reports WHERE archive=?1 AND time>=?2 AND time<?3 AND (?4 IS NULL OR source_id=?4)
+         AND (?5='' OR has_text(body ->> '$.label',?5) OR EXISTS (
+             SELECT 1 FROM json_tree(body,'$.ai_summary') WHERE type='text' AND has_text(atom,?5)))
+         ORDER BY time DESC,seq DESC LIMIT 31 OFFSET ?6";
+    let mut result = rows::objects(conn, sql, params![archive, since, until, source, needle, offset], &json!({}))?;
+    let more = result.len() > 30;
+    result.truncate(30);
+    if let Some(first) = result.first_mut() {
+        let text: String =
+            conn.query_row("SELECT body FROM reports WHERE id=?1", [first["id"].as_str()], |r| r.get(0))?;
+        *first = summary(&serde_json::from_str(&text)?);
+    }
+    let sources = rows::objects(
+        conn,
+        "SELECT id,title AS label FROM schedules WHERE report_period<>''
+        UNION ALL SELECT source_id,body ->> '$.label' FROM reports WHERE archive=0 AND source_id<>''
+        AND source_id NOT IN (SELECT id FROM schedules WHERE report_period<>'') GROUP BY source_id HAVING max(seq)
+        ORDER BY label,id",
+        [],
+        &json!({}),
+    )?;
+    Ok(json!({"rows":result,"more":more,"sources":sources,"revision":reports_revision(conn)?}))
 }

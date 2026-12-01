@@ -1,21 +1,33 @@
 use super::*;
 
-const REAL_DUMP: &str = include_str!("../../tests/fixtures/restricted-dump.yml");
-/// 0.2.2-rc.1 drops `tool-subagent-list-agents` and adds `tool-executor-native`.
-const REAL_DUMP_022: &str = include_str!("../../tests/fixtures/restricted-dump-0.2.2.yml");
+const DESKTOP_VERSION: &str = "0.2.2-rc.5";
+const STOCK_ACP: &str = include_str!("../../tests/fixtures/acp-stock-0.2.2-rc.5.yml");
+
+fn restricted_dump() -> String {
+    let mut rows: Vec<Value> = yaml_serde::from_str(STOCK_ACP).unwrap();
+    let patch: Vec<Value> = yaml_serde::from_str(RESTRICTED_PATCH).unwrap();
+    for change in patch {
+        let id = &change["id"];
+        let row = rows.iter_mut().find(|row| &row["id"] == id).unwrap_or_else(|| panic!("missing ACP row {id:?}"));
+        assert_eq!(change["disabled"].as_bool(), Some(true));
+        row["disabled"] = Value::Bool(true);
+    }
+    yaml_serde::to_string(&rows).unwrap()
+}
 
 #[test]
-fn real_runtime_dumps_verify_and_deviations_fail_closed() {
-    for (version, dump) in [("0.2.1-rc.2", REAL_DUMP), ("0.2.2-rc.1", REAL_DUMP_022)] {
-        let ready = verify_dump(version, dump).unwrap();
-        assert!(ready.active_ids.iter().any(|id| id == "acp") && !ready.active_ids.iter().any(|id| id == "tool-fs"));
-        assert!(ready.active_ids.len() > 30 && ready.runtime_version == version);
-        let extra = format!("{dump}- id: user-tool-plugin\n  name: '@deepseek-ai/dsh-tool-user'\n");
-        assert!(verify_dump(version, &extra).unwrap_err().to_string().contains("user-tool-plugin"));
-        let enabled = dump.replace("  disabled: true\n- id: tool-fs-search", "  disabled: false\n- id: tool-fs-search");
+fn desktop_overlay_disables_team_and_filesystem_tools_and_rejects_unknown_entries() {
+    let dump = restricted_dump();
+    let ready = verify_dump(DESKTOP_VERSION, &dump).unwrap();
+    assert_eq!(ready.runtime_version, DESKTOP_VERSION);
+    assert!(ready.active_ids.iter().any(|id| id == "acp"));
+    for id in ["agent-team", "tool-agent-team", "tool-fs"] {
+        let enabled = dump.replace(&format!("- id: {id}\n  disabled: true"), &format!("- id: {id}"));
         assert_ne!(enabled, dump);
-        assert!(verify_dump(version, &enabled).unwrap_err().to_string().contains("`tool-fs`"));
+        assert!(verify_dump(DESKTOP_VERSION, &enabled).unwrap_err().to_string().contains(&format!("`{id}`")));
     }
+    let extra = format!("{dump}- id: user-tool-plugin\n");
+    assert!(verify_dump(DESKTOP_VERSION, &extra).unwrap_err().to_string().contains("user-tool-plugin"));
 }
 
 #[test]
@@ -122,10 +134,10 @@ fn explicit_setup_initializes_once_without_overwriting_an_existing_profile() {
     let home = base.join("fixture home");
     let profile = materialize_profile(&base.join("assets"), &home).unwrap();
     let launcher = base.join("fixture dsh.cmd");
-    let script = format!("@echo off\r\nif \"%~1\"==\"--version\" (echo 0.2.2-rc.1& exit /b 0)\r\nif not \"%~5\"==\"--dump-config\" exit /b 9\r\necho dump>>\"%DSH_HOME%\\calls.txt\"\r\nif not exist \"%DSH_HOME%\\profiles\\acp\" mkdir \"%DSH_HOME%\\profiles\\acp\"\r\nif not exist \"%DSH_HOME%\\profiles\\acp\\package.json\" copy /y \"%~dp0manifest.json\" \"%DSH_HOME%\\profiles\\acp\\package.json\" >nul\r\ntype \"%~dp0dump.yml\"\r\n");
+    let script = format!("@echo off\r\nif \"%~1\"==\"--version\" (echo {DESKTOP_VERSION}& exit /b 0)\r\nif not \"%~5\"==\"--dump-config\" exit /b 9\r\necho dump>>\"%DSH_HOME%\\calls.txt\"\r\nif not exist \"%DSH_HOME%\\profiles\\acp\" mkdir \"%DSH_HOME%\\profiles\\acp\"\r\nif not exist \"%DSH_HOME%\\profiles\\acp\\package.json\" copy /y \"%~dp0manifest.json\" \"%DSH_HOME%\\profiles\\acp\\package.json\" >nul\r\ntype \"%~dp0dump.yml\"\r\n");
     let manifest = r#"{"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-acp-app"]}}}"#;
     fs::write(base.join("manifest.json"), manifest).unwrap();
-    fs::write(base.join("dump.yml"), REAL_DUMP).unwrap();
+    fs::write(base.join("dump.yml"), restricted_dump()).unwrap();
     fs::create_dir_all(&home).unwrap();
     let config = profile.readiness(&launcher, &home, &base);
     fs::write(&launcher, &script).unwrap();

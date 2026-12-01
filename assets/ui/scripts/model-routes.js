@@ -52,7 +52,7 @@ const apiEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map((re
 const driverLabels = {
   codex: 'Codex CLI',
   dsh: 'DeepSeek Harness',
-  api: 'OpenAI Chat Completions 兼容 API',
+  api: 'OpenAI兼容API',
 };
 function help(text) {
   return `<button type="button" class="help-dot" aria-label="说明" data-help="${esc(text)}">?</button>`;
@@ -74,7 +74,8 @@ function draftConnections() {
   return [...(state.config.codex ? [defaultConnection()] : []), ...state.config.ai_connections];
 }
 function connectionCard(c) {
-  return `<article class="ai-connection" data-ai-connection="${esc(c.id)}"><div class="connection-summary"><b>${esc(c.name)}</b><span class="badge connection-driver" title="${esc(driverLabels[c.driver] || c.driver)}">${esc(driverLabels[c.driver] || c.driver)}</span><div class="connection-actions"><button data-ai-edit="${esc(c.id)}">编辑</button><button class="quiet" data-ai-remove="${esc(c.id)}">删除</button></div></div><div data-connection-editor="${esc(c.id)}"></div></article>`;
+  const label = c.driver === 'api' ? (c.responses ? 'Responses' : 'Chat Completions') : driverLabels[c.driver] || c.driver;
+  return `<article class="ai-connection" data-ai-connection="${esc(c.id)}"><div class="connection-summary"><b>${esc(c.name)}</b><span class="badge connection-driver" title="${esc(label)}">${esc(label)}</span><div class="connection-actions"><button data-ai-edit="${esc(c.id)}">编辑</button><button class="quiet" data-ai-remove="${esc(c.id)}">删除</button></div></div><div data-connection-editor="${esc(c.id)}"></div></article>`;
 }
 function extraConnectionFields() {
   return `<div id="ai-connections">${draftConnections().map(connectionCard).join('')}</div><button class="add-connection" data-ai-add>＋ 添加连接</button><div id="new-connection-editor"></div>`;

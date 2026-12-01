@@ -18,6 +18,8 @@ pub struct Schedule {
     pub description: String,
     pub frequency: String,
     pub weekdays: Vec<u32>,
+    pub month_day: u32,
+    pub report_period: String,
     pub time: String,
     pub enabled: bool,
     pub created: i64,
@@ -74,8 +76,8 @@ pub fn validate(s: &mut Schedule) -> Result<()> {
     if s.description.chars().count() > 6000 {
         crate::bail!("事项描述最多6000字");
     }
-    if !["daily", "weekly"].contains(&s.frequency.as_str()) {
-        crate::bail!("请选择每日或每周");
+    if !["daily", "weekly", "monthly"].contains(&s.frequency.as_str()) {
+        crate::bail!("请选择每日、每周或每月");
     }
     let clock = NaiveTime::parse_from_str(&s.time, "%H:%M").map_err(|_| Error::new("请填写有效的生成时间（时:分）"))?;
     s.time = clock.format("%H:%M").to_string();
@@ -84,7 +86,13 @@ pub fn validate(s: &mut Schedule) -> Result<()> {
     if s.frequency == "weekly" && (s.weekdays.is_empty() || s.weekdays.iter().any(|d| !(1..=7).contains(d))) {
         crate::bail!("每周事项至少选择一个星期，星期一至星期日分别为1–7");
     }
-    if s.frequency == "daily" {
+    if !s.report_period.is_empty() {
+        report_range(&s.report_period, time::now())?;
+    }
+    if s.frequency == "monthly" && !(1..=31).contains(&s.month_day) {
+        crate::bail!("每月日期应为1–31");
+    }
+    if s.frequency != "weekly" {
         s.weekdays.clear();
     }
     if s.tags.len() > 40 || s.tags.iter().any(|t| !tags::valid(t)) {
@@ -96,10 +104,16 @@ pub fn validate(s: &mut Schedule) -> Result<()> {
 }
 
 fn occurrence(s: &Schedule, day: NaiveDate) -> Option<i64> {
-    if !s.enabled || !["daily", "weekly"].contains(&s.frequency.as_str()) {
+    if !s.enabled || !["daily", "weekly", "monthly"].contains(&s.frequency.as_str()) {
         return None;
     }
     if s.frequency == "weekly" && !s.weekdays.contains(&day.weekday().number_from_monday()) {
+        return None;
+    }
+    if s.frequency == "monthly"
+        && day.day() != s.month_day
+        && !(day.day() < s.month_day && day.succ_opt()?.month() != day.month())
+    {
         return None;
     }
     if s.last_generated_on.as_str() >= day.format("%Y-%m-%d").to_string().as_str() {
@@ -116,7 +130,41 @@ pub fn due_today(s: &Schedule, at: i64) -> Option<i64> {
 
 pub fn next_occurrence(s: &Schedule, at: i64) -> Option<i64> {
     let day = shanghai_day(at)?;
-    (0..=7).find_map(|days| occurrence(s, day + Duration::days(days)))
+    (0..=if s.frequency == "monthly" { 31 } else { 7 }).find_map(|days| occurrence(s, day + Duration::days(days)))
+}
+
+/// A rolling window ends at the trigger; previous periods use complete Shanghai calendar units.
+pub fn report_range(period: &str, at: i64) -> Result<(i64, i64)> {
+    let day = shanghai_day(at).ok_or("统计日期无效")?;
+    let midnight = |d| local_ms(d, NaiveTime::MIN).ok_or_else(|| Error::new("统计日期无效"));
+    let (count, unit) = period.split_once(':').ok_or("请选择统计时段")?;
+    if count == "previous" {
+        let end = match unit {
+            "day" => day,
+            "week" => day - Duration::days(i64::from(day.weekday().num_days_from_monday())),
+            "month" => day.with_day(1).unwrap(),
+            "year" => day.with_ordinal(1).unwrap(),
+            _ => crate::bail!("统计单位无效"),
+        };
+        let start = match unit {
+            "day" => end.pred_opt(),
+            "week" => end.checked_sub_signed(Duration::days(7)),
+            "month" => end.checked_sub_months(chrono::Months::new(1)),
+            _ => end.checked_sub_months(chrono::Months::new(12)),
+        }
+        .ok_or("统计日期超出范围")?;
+        return Ok((midnight(start)?, midnight(end)?));
+    }
+    let n: u32 = count.parse().ok().filter(|v| (1..=3650).contains(v)).ok_or("统计时段请输入1–3650的整数")?;
+    let start = match unit {
+        "day" => day.checked_sub_signed(Duration::days(n.into())),
+        "week" => day.checked_sub_signed(Duration::weeks(n.into())),
+        "month" => day.checked_sub_months(chrono::Months::new(n)),
+        "year" => day.checked_sub_months(chrono::Months::new(n * 12)),
+        _ => crate::bail!("统计单位无效"),
+    }
+    .ok_or("统计日期超出范围")?;
+    Ok((midnight(start)? + (at - midnight(day)?), at + 1))
 }
 
 pub(crate) fn parse(v: &Value) -> Result<Schedule> {

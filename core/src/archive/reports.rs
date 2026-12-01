@@ -1,12 +1,11 @@
-//! Reports: the manual report and the morning report.
+//! Manual and scheduled reports use the same time-window and batching logic.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{event, task_brief, Mode, Model, MorningJob, Prepared};
+use super::{Mode, Model, Prepared, ReportJob};
 use crate::ai::prompt::require_purpose;
 use crate::analysis::batch::fit_prefix;
 use crate::{exec, time, Ctx, Error, Result};
@@ -16,19 +15,43 @@ pub(crate) fn row_count(payload: &Value) -> usize {
     ["report_tasks", "delta"].into_iter().filter_map(|key| payload[key].as_array()).map(Vec::len).sum()
 }
 
-/// What the report model reads: the selected tasks and their new changes.
-/// It cannot read messages, so it gets no message ids.
-pub fn request(r: &Value, mode: Mode) -> Prepared {
-    let rows = |section: &str| r[section].as_array().map_or(&[][..], Vec::as_slice);
-    let tasks: Vec<Value> = rows("tasks").iter().map(task_brief).collect();
-    let delta: Vec<Value> = rows("delta").iter().map(event).collect();
-    Prepared {
-        purpose: "report",
-        payload: json!({
-            "report_tasks": tasks, "delta": delta, "label": r["label"], "time": time::stamp(time::now()),
-            "_trigger": if mode == Mode::Manual { "manual_report" } else { "scheduled_report" },
-        }),
+impl ReportJob {
+    pub fn manual(p: &Value, at: i64) -> Result<Self> {
+        let label = p["label"].as_str().unwrap_or("手动报表").trim();
+        if label.is_empty() || label.chars().count() > 200 {
+            crate::bail!("报表名称需要1–200字");
+        }
+        let (since, until) = if p.get("from").is_some() || p.get("to").is_some() {
+            let from = p["from"].as_str().and_then(time::day_start).ok_or("请选择开始日期")?;
+            let to = p["to"].as_str().and_then(time::day_start).ok_or("请选择结束日期")?;
+            (from, (to + time::DAY).min(at + 1))
+        } else {
+            crate::tasks::schedule::report_range(p["period"].as_str().unwrap_or("1:day"), at)?
+        };
+        if since >= until {
+            crate::bail!("统计日期范围无效");
+        }
+        Ok(Self { label: label.into(), since, until, ..Default::default() })
     }
+}
+
+fn request(r: &Value, mode: Mode, parts: &[(String, Value)], previous: &Value) -> Prepared {
+    let mut payload = json!({"report_tasks":[],"delta":[],"label":r["label"],"time":time::stamp(r["time"].as_i64().unwrap()),
+        "since":time::stamp(r["since"].as_i64().unwrap()),"until":time::stamp(r["until"].as_i64().unwrap()-1),
+        "_trigger":if mode==Mode::Manual {"manual_report"}else{"scheduled_report"}});
+    for field in ["history_since", "detail_since"] {
+        let boundary = r[field].as_i64().unwrap();
+        if r["since"].as_i64().unwrap() < boundary {
+            payload["coverage"][field] = json!(time::stamp(boundary));
+        }
+    }
+    if !previous.is_null() {
+        payload["previous_summary"] = previous.clone();
+    }
+    for (section, row) in parts {
+        payload[if section == "tasks" { "report_tasks" } else { "delta" }].as_array_mut().unwrap().push(row.clone());
+    }
+    Prepared { purpose: "report", payload }
 }
 
 /// Map the model result onto the report.
@@ -50,95 +73,82 @@ pub fn apply(r: &mut Value, result: Result<Value>) {
     }
 }
 
-async fn summarize(ctx: &Ctx, model: &dyn Model, mut r: Value, mode: Mode) -> Result<Value> {
-    let Some(_release) = exec::Flag::claim(&ctx.archive.summary_busy) else { return Ok(r) };
+pub async fn report_result(ctx: &Ctx, model: &dyn Model, job: ReportJob, mode: Mode) -> Result<Value> {
+    require_purpose(&ctx.config.get(), "report")?;
+    let slot = &ctx.archive.summary_slot;
+    let _release = if mode == Mode::Automatic {
+        slot.acquire().await.expect("report slot stays open")
+    } else {
+        slot.try_acquire().map_err(|_| Error::new("已有报表正在生成"))?
+    };
+    let config = ctx.config.get();
+    let mut r =
+        ctx.db.prepare_report(job, time::now(), config.message_retention_days, config.result_retention_days).await?;
+    let id = r["id"].as_str().unwrap();
+    let mut left = (r["task_count"].as_u64().unwrap() + r["delta_count"].as_u64().unwrap()) as usize;
     let result = async {
         super::archive_blocks(ctx).await?;
-        let config = ctx.config.get();
-        let limit = config.max_input_chars;
-        let timeout = Duration::from_secs(config.ai_timeout_seconds.max(1));
-        let mut base = {
-            let measured = model.measure(request(&r, mode))?;
-            if measured.total <= limit || row_count(&measured.request.payload) <= 1 {
-                return super::ask(ctx, model, measured, timeout).await;
-            }
-            measured.request
-        };
         let started = Instant::now();
-        let all_tasks = base.payload["report_tasks"].take();
-        let mut all_delta = base.payload["delta"].take();
-        let mut tasks = all_tasks.as_array().unwrap().as_slice();
-        let delta = all_delta.as_array_mut().unwrap();
-        let titles: HashMap<_, _> = tasks.iter().map(|t| (t["id"].as_str().unwrap(), &t["title"])).collect();
-        for e in delta.iter_mut() {
-            if let Some(title) = e["task_id"].as_str().and_then(|id| titles.get(id)) {
-                e["task_title"] = (*title).clone();
-            }
-        }
-        let mut delta = delta.as_slice();
+        let timeout = Duration::from_secs(config.ai_timeout_seconds.max(1));
+        let mut previous = Value::Null;
+        let mut buffer = Vec::new();
+        let mut offset = 0;
         loop {
-            let remaining = tasks.len() + delta.len();
-            let measure = |n: usize| {
-                let t = n.min(tasks.len());
-                let mut request = base.clone();
-                request.payload["report_tasks"] = json!(&tasks[..t]);
-                request.payload["delta"] = json!(&delta[..n - t]);
-                model.measure(request)
+            let measure = |rows: &[(String, Value)]| model.measure(request(&r, mode, rows, &previous));
+            let mut limit = if buffer.is_empty() { left.min(64) } else { 0 };
+            let all = loop {
+                let more = ctx.db.report_input(id.to_owned(), offset, limit).await?;
+                offset += more.len();
+                buffer.extend(more);
+                let all = measure(&buffer)?;
+                if all.total > config.max_input_chars || buffer.len() == left {
+                    break all;
+                }
+                limit = 64;
             };
-            let (n, request) = fit_prefix(remaining, |n| {
-                let m = measure(n)?;
-                Ok((n == 1 || m.total <= limit).then_some(m))
-            })?
-            .unwrap();
-            let left = timeout.checked_sub(started.elapsed()).ok_or_else(|| Error::new("报表生成超过总时限"))?;
-            let summary = super::ask(ctx, model, request, left).await?;
-            if n == remaining {
-                return Ok(summary);
+            let (n, measured) = if all.total <= config.max_input_chars || buffer.len() <= 1 {
+                (buffer.len(), all)
+            } else {
+                fit_prefix(buffer.len(), |n| {
+                    let m = measure(&buffer[..n])?;
+                    Ok((n == 1 || m.total <= config.max_input_chars).then_some(m))
+                })?
+                .unwrap()
+            };
+            let remaining = timeout.checked_sub(started.elapsed()).ok_or("报表生成超过总时限")?;
+            previous = super::ask(ctx, model, measured, remaining).await?;
+            left -= n;
+            if left == 0 {
+                return Ok(previous);
             }
-            base.payload["previous_summary"] = summary;
-            let t = n.min(tasks.len());
-            tasks = &tasks[t..];
-            delta = &delta[n - t..];
+            buffer.drain(..n);
         }
     }
     .await;
-    if result.as_ref().is_err_and(|e| e.0 == crate::ai::DEFERRED) {
-        return Ok(r);
-    }
     apply(&mut r, result);
     ctx.db.finish_report(r).await
 }
 
-/// A report with its summary attempt; failures stay in the report.
-pub async fn report_result(ctx: &Ctx, model: &dyn Model, label: &str, mode: Mode) -> Result<Value> {
-    require_purpose(&ctx.config.get(), "report")?;
-    let r = ctx.db.prepare_report(label.to_string(), time::now()).await?;
-    if r["summary_status"] == "pending" {
-        return summarize(ctx, model, r, mode).await;
-    }
-    Ok(r)
-}
-
 /// `report`: an interrupted summary is an error, other failures are shown
 /// in the report.
-pub async fn report(ctx: &Ctx, model: &dyn Model, label: &str, mode: Mode) -> Result<Value> {
-    let r = report_result(ctx, model, label, mode).await?;
+pub async fn report(ctx: &Ctx, model: &dyn Model, job: ReportJob, mode: Mode) -> Result<Value> {
+    let r = report_result(ctx, model, job, mode).await?;
     if r["summary_error"] == exec::CANCELLED {
         return Err(Error::new(exec::CANCELLED));
     }
     Ok(r)
 }
 
-/// Run the first queued morning job once; failures are not retried.
-pub async fn morning_tick(ctx: &Arc<Ctx>, model: &dyn Model) -> Result<Option<MorningJob>> {
+/// Run one queued scheduled report per tick.
+pub async fn scheduled_tick(ctx: &Arc<Ctx>, model: &dyn Model) -> Result<Option<ReportJob>> {
     if ctx.exec.ai_busy() {
         return Ok(None);
     }
-    let job = ctx.db.claim_morning_job().await?;
+    let job = ctx.db.claim_report_job().await?;
     let Some(mut job) = job else {
         return Ok(None);
     };
-    let result = report_result(ctx, model, "早报", Mode::Automatic).await;
+    let result = report_result(ctx, model, job.clone(), Mode::Automatic).await;
     let (status, error, finished) = match &result {
         Ok(r) if ["done", "reused", "fallback"].contains(&r["summary_status"].as_str().unwrap_or("")) => {
             ("succeeded", String::new(), r["finished"].as_i64().unwrap_or(0))
@@ -148,7 +158,7 @@ pub async fn morning_tick(ctx: &Arc<Ctx>, model: &dyn Model) -> Result<Option<Mo
             r["summary_error"]
                 .as_str()
                 .filter(|e| !e.is_empty())
-                .unwrap_or("早报已生成，但汇总未完成；不会自动重试")
+                .unwrap_or("报表已生成，但汇总未完成；不会自动重试")
                 .to_string(),
             r["finished"].as_i64().unwrap_or(0),
         ),
@@ -156,6 +166,6 @@ pub async fn morning_tick(ctx: &Arc<Ctx>, model: &dyn Model) -> Result<Option<Mo
     };
     job.status = status.into();
     job.error = error;
-    let job = ctx.db.finish_morning_job(job, finished).await?;
+    let job = ctx.db.finish_report_job(job, finished).await?;
     Ok(Some(job))
 }

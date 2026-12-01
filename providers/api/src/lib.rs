@@ -1,5 +1,4 @@
-//! OpenAI-compatible analysis client: Chat Completions over an API key, or
-//! the Responses backend of a ChatGPT sign-in, with the shared SS tool
+//! OpenAI-compatible analysis client for Chat Completions and Responses, with the shared SS tool
 //! loop, SSE assembly and the JSON Schema subset ShiShi validates against.
 //! Callers resolve credentials; nothing here reads storage or logs bodies.
 

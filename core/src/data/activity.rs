@@ -91,7 +91,7 @@ const TIMELINE: &str = "WITH timeline AS (
             AND json_extract(o.detail, '$.request_id') = json_extract(a.detail, '$.request_id')))
     UNION ALL
     SELECT time, '1:' || token, 1, seq, token, kind, detail, change_summary, before, after, task_id
-    FROM task_audit WHERE time >= ?2 AND time < ?3
+    FROM audit_history WHERE time >= ?2 AND time < ?3
 )
 SELECT l.*, k.title AS task_title, k.number AS task_number
 FROM timeline AS l LEFT JOIN tasks AS k ON k.id = l.task_id

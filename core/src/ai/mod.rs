@@ -81,8 +81,18 @@ pub fn failure_class(error: &str) -> &'static str {
         "upstream_timeout"
     } else if any(&["tool arguments"]) {
         "tool_arguments"
-    } else if any(&["timeout", "timed out", "超时", "deadline", "temporar", "unavailable", "connection reset", "eof"])
-    {
+    } else if any(&[
+        "timeout",
+        "timed out",
+        "超时",
+        "deadline",
+        "temporar",
+        "unavailable",
+        "connection reset",
+        "eof",
+        "连接已断开",
+        "http连接失败",
+    ]) {
         "temporary_failure"
     } else if any(&["来源", "插件", "source", "plugin", "scan"]) {
         "source_failure"

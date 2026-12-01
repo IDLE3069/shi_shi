@@ -132,8 +132,8 @@ pub fn normalize(t: &mut Task) {
         t.status = "待处理".into();
     }
     t.tags.retain(tags::valid);
-    t.tags.sort();
-    t.tags.dedup();
+    let mut seen = std::collections::BTreeSet::new();
+    t.tags.retain(|tag| seen.insert(tag.clone()));
     normalize_evidence(&mut t.evidence);
     refresh_summary(t);
 }
@@ -178,9 +178,8 @@ pub fn mark_content_changed(t: &mut Task, at: i64) {
 
 pub fn normalize_evidence(e: &mut Evidence) {
     for rows in [&mut e.direct, &mut e.background, &mut e.completion] {
-        rows.retain(|id| !id.trim().is_empty());
-        rows.sort();
-        rows.dedup();
+        let mut seen = std::collections::HashSet::new();
+        rows.retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
     }
 }
 

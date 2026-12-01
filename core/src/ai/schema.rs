@@ -163,7 +163,7 @@ fn base_schema(kind: &str) -> Value {
         }
         "schedule" => {
             let item = all_required_object(
-                json!({"title":text(),"description":text(),"frequency":{"type":"string","enum":["daily","weekly",""]},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7}},"time":text()}),
+                json!({"title":text(),"description":text(),"frequency":{"type":"string","enum":["daily","weekly","monthly",""]},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7}},"month_day":{"type":"integer","minimum":0,"maximum":31},"report_period":text(),"time":text()}),
             );
             json!({"type":"object","additionalProperties":false,"properties":{"error":text(),"schedule":item},"required":["error","schedule"]})
         }

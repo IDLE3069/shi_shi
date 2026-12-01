@@ -26,6 +26,7 @@ pub struct Scope {
     pub selected: String,
     /// Day shown on the logs page.
     pub log_day: String,
+    pub report_filter: Value,
 }
 
 impl Scope {
@@ -35,7 +36,13 @@ impl Scope {
             "" if page == "logs" => time::today(),
             day => day.to_string(),
         };
-        Self { task: params.str_of("task").into(), selected: params.str_of("selected_task").into(), log_day, page }
+        Self {
+            report_filter: params["report_filter"].clone(),
+            task: params.str_of("task").into(),
+            selected: params.str_of("selected_task").into(),
+            log_day,
+            page,
+        }
     }
 
     /// Whether `id` is the task the page points at and so needs full detail.

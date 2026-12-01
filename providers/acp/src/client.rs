@@ -154,9 +154,14 @@ impl SessionInfo {
         self.option("reasoning_effort")
     }
 
+    pub fn effort_choices(&self) -> &[ConfigChoice] {
+        self.effort_option().map(|o| o.choices.as_slice()).unwrap_or_default()
+    }
+
     /// Model values are opaque; the bridge emits `JSON.stringify([provider, model])`.
     pub fn find_model_value(&self, provider: &str, model: &str) -> Option<String> {
-        let wanted = (provider.to_string(), model.to_string());
+        let provider = if provider.is_empty() { self.current_model_route()?.0 } else { provider.into() };
+        let wanted = (provider, model.to_string());
         let choices = &self.model_option()?.choices;
         choices.iter().find(|c| serde_json::from_str(&c.value).ok() == Some(wanted.clone())).map(|c| c.value.clone())
     }
@@ -388,11 +393,7 @@ impl AcpClient {
         Ok(())
     }
 
-    fn find(
-        &self,
-        session_id: &str,
-        pick: impl FnOnce(&SessionInfo) -> Option<String>,
-    ) -> Result<Option<String>, ClientError> {
+    fn with_session<T>(&self, session_id: &str, pick: impl FnOnce(&SessionInfo) -> T) -> Result<T, ClientError> {
         let sessions = self.sessions.lock().unwrap();
         Ok(pick(sessions.get(session_id).ok_or_else(|| ClientError::UnknownSession(session_id.into()))?))
     }
@@ -404,15 +405,33 @@ impl AcpClient {
         model: &str,
         timeout: Duration,
     ) -> Result<(), ClientError> {
-        let value = self
-            .find(session_id, |s| s.find_model_value(provider, model))?
-            .ok_or_else(|| ClientError::ModelNotAdvertised(provider.into(), model.into()))?;
+        let value = self.with_session(session_id, |s| s.find_model_value(provider, model))?.ok_or_else(|| {
+            ClientError::ModelNotAdvertised(
+                if provider.is_empty() { "current provider" } else { provider }.into(),
+                model.into(),
+            )
+        })?;
         self.set_option(session_id, "model", value, timeout)
+    }
+
+    /// DSH advertises effort choices for the selected model only. Use the
+    /// disposable discovery session to read each model without prompting it.
+    pub fn model_efforts(
+        &self,
+        session: &SessionInfo,
+        model: &ConfigChoice,
+        timeout: Duration,
+    ) -> Result<Vec<ConfigChoice>, ClientError> {
+        if session.model_value.as_ref() == Some(&model.value) {
+            return Ok(session.effort_choices().to_vec());
+        }
+        self.set_option(&session.session_id, "model", model.value.clone(), timeout)?;
+        self.with_session(&session.session_id, |s| s.effort_choices().to_vec())
     }
 
     pub fn select_effort(&self, session_id: &str, effort: &str, timeout: Duration) -> Result<(), ClientError> {
         let value = self
-            .find(session_id, |s| s.find_effort_value(effort))?
+            .with_session(session_id, |s| s.find_effort_value(effort))?
             .ok_or_else(|| ClientError::EffortNotAdvertised(effort.into()))?;
         self.set_option(session_id, "reasoning_effort", value, timeout)
     }

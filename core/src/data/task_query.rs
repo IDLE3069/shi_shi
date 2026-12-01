@@ -370,7 +370,7 @@ pub fn changes(conn: &Connection, p: &Value) -> Result<Value> {
         .ok_or("事项不存在")?;
     let all = change_count(conn, id)?;
     let source = format!(
-        "SELECT *, time AS k0, seq AS k1 FROM task_audit WHERE {HISTORY} AND time >= ?2 AND time <= ?3 \
+        "SELECT *, time AS k0, seq AS k1 FROM audit_history AS task_audit WHERE {HISTORY} AND time >= ?2 AND time <= ?3 \
          AND (?4 = '' OR audit_matches(kind, task_id, detail, before, after, ?5, ?6, ?4))"
     );
     let args: Vec<rusqlite::types::Value> =

@@ -7,6 +7,9 @@ use std::{
 include!("src/ui_bundle.rs");
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=SHISHI_UPDATE_REPOSITORY");
+    let repository = env::var("SHISHI_UPDATE_REPOSITORY").unwrap_or_else(|_| "IDLE3069/shi_shi".into());
+    println!("cargo:rustc-env=SHISHI_UPDATE_REPOSITORY={repository}");
     // Release packaging may pin the publication time; otherwise use the clock.
     println!("cargo:rerun-if-env-changed=SHISHI_PACKAGE_PUBLISHED_AT");
     let built = env::var("SHISHI_PACKAGE_PUBLISHED_AT")

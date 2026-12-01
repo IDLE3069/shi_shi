@@ -96,3 +96,22 @@ fn draft_is_enabled_and_unsaved_or_reports_the_ai_error() {
     assert_eq!(parse_draft(&json!({"error": "无法识别"})).unwrap_err().0, "无法识别");
     assert_eq!(format_input("  ").unwrap_err().0, "请输入1–6000字的定时事项描述");
 }
+
+#[test]
+fn monthly_occurrences_and_previous_periods_follow_the_shanghai_calendar() {
+    let mut s = daily();
+    s.frequency = "monthly".into();
+    s.month_day = 31;
+    for end in ["2027-02-28", "2028-02-29", "2028-04-30", "2028-05-31"] {
+        let due = at(&format!("{end}T09:00:00+08:00"));
+        assert_eq!(next_occurrence(&s, due - 3 * crate::time::DAY), Some(due));
+        assert_eq!(due_today(&s, due), Some(due));
+        assert_eq!(due_today(&s, due - crate::time::DAY), None);
+    }
+    let now = at("2028-03-01T12:00:00+08:00");
+    assert_eq!(
+        report_range("previous:month", now).unwrap(),
+        (at("2028-02-01T00:00:00+08:00"), at("2028-03-01T00:00:00+08:00"))
+    );
+    assert_eq!(report_range("1:year", now).unwrap(), (at("2027-03-01T12:00:00+08:00"), now + 1));
+}

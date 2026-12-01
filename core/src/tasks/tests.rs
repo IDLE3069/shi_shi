@@ -232,6 +232,7 @@ fn change_history_pages_sorts_and_searches() {
 #[test]
 fn schedules_generate_once_per_day() {
     let c = conn();
+    let initial = schedule::list(&c).unwrap();
     let s = schedule::edit(
         &c,
         &json!({"schedule": {"title": "日报", "frequency": "daily", "time": "00:00", "enabled": true,
@@ -246,7 +247,7 @@ fn schedules_generate_once_per_day() {
     assert_eq!(schedule::generate(&c, at).unwrap(), 0);
     assert!(!schedule::has_due(&c, at).unwrap());
     // Even with the day marker lost, the per-day index keeps one task.
-    c.execute("UPDATE schedules SET last_generated_on = ''", []).unwrap();
+    c.execute("UPDATE schedules SET last_generated_on = '' WHERE id=?1", [s["id"].as_str().unwrap()]).unwrap();
     assert_eq!(schedule::generate(&c, at).unwrap(), 0);
     let tasks = crate::data::tasks::list(&c, "schedule_id <> ''").unwrap();
     assert_eq!(tasks.len(), 1);
@@ -259,7 +260,7 @@ fn schedules_generate_once_per_day() {
     assert_eq!(err(schedule::edit(&c, &stale)), "定时事项已更新，请重新打开编辑");
     assert_eq!(err(schedule::delete(&c, &json!({"id": s["id"], "updated": 1}))), "定时事项已更新，请刷新后重试");
     schedule::delete(&c, &json!({"id": s["id"], "updated": s["updated"]})).unwrap();
-    assert!(schedule::list(&c).unwrap().is_empty());
+    assert_eq!(schedule::list(&c).unwrap(), initial);
     assert_eq!(crate::data::tasks::list(&c, "1").unwrap().len(), 1);
 }
 
@@ -979,4 +980,109 @@ fn console_changes_notify_and_window_edits_stay_silent() {
         .collect::<Vec<_>>();
     let id = c["id"].as_str().map(String::from);
     assert_eq!(notices, [("CLI 新建", "新增事项", id.as_ref()), ("CLI 新建", "状态改为已完成", id.as_ref())]);
+}
+
+#[test]
+fn history_stores_changed_fields_and_checkpoints_without_rewriting_associations() {
+    let mut c = conn();
+    let messages: Vec<_> =
+        ["z", "a", "b"].map(|id| messages::sample("source", id, time::now(), id)).into_iter().collect();
+    for msg in &messages {
+        crate::data::messages::upsert(&c, msg).unwrap();
+    }
+    let (z, a, b) = (&messages[0].id, &messages[1].id, &messages[2].id);
+    let body = "合成记录".repeat(100);
+    let task = create(&c, json!({"title":"增量","description":body,"evidence":{"direct":[z]}}));
+    let change = |c: &Connection, changes: Value| {
+        let version = get(c, &task.id).updated;
+        edit::edit(c, &json!({"task":{"id":task.id,"updated":version},"changes":changes}))
+    };
+    let fields = |c: &Connection, field: &str| -> (bool, Value) {
+        let (base, text): (bool, String) = c
+            .query_row(
+                "SELECT base,value FROM task_fields WHERE task_id=?1 AND field=?2 ORDER BY version DESC LIMIT 1",
+                [&task.id, field],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        (base, serde_json::from_str(&text).unwrap())
+    };
+    c.execute("UPDATE task_versions SET at=at-?1", [2 * time::DAY]).unwrap();
+    let first = change(
+        &c,
+        json!([{"field":"evidence.direct","op":"add","value":[a,a]},
+                               {"field":"description","op":"add","value":"甲乙"}]),
+    )
+    .unwrap();
+    assert_eq!(first["evidence"]["direct"], json!([z, a]));
+    assert_eq!(fields(&c, "evidence.direct"), (false, json!({"remove":[],"add":[a]})));
+    assert_eq!(fields(&c, "description").1["add"], "甲乙");
+    let second = change(
+        &c,
+        json!([{"field":"evidence.direct","op":"remove","value":[z]},
+                               {"field":"evidence.background","op":"add","value":[b]},
+                               {"field":"description","op":"remove","at":body.chars().count(),"value":"甲"}]),
+    )
+    .unwrap();
+    assert_eq!(fields(&c, "evidence.direct"), (true, json!([a])));
+    assert_eq!(second["description"], format!("{body}乙"));
+    assert_eq!(second["evidence"]["background"], json!([b]));
+    let raw: String = c.query_row("SELECT after FROM task_audit ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert!(!raw.contains(&body) && !raw.contains(a));
+    let stored: String =
+        c.query_row("SELECT after FROM audit_history ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), second);
+    for op in ["INSERT", "DELETE", "UPDATE"] {
+        c.execute_batch(&format!("CREATE TEMP TRIGGER no_{op} BEFORE {op} ON task_evidence BEGIN SELECT RAISE(ABORT,'unexpected evidence write'); END")).unwrap();
+    }
+    let status = change(&c, json!([{"field":"status","op":"set","value":"处理中"}])).unwrap();
+    let version = status["updated"].as_i64().unwrap();
+    let count = |c: &Connection| c.query_row("SELECT count(*) FROM task_versions", [], |r| r.get::<_, i64>(0)).unwrap();
+    let original = count(&c);
+    assert!(change(&c, json!([{"field":"description","op":"remove","at":0,"value":"甲"}])).is_err());
+    c.execute_batch(
+        "CREATE TEMP TRIGGER no_history BEFORE INSERT ON task_fields BEGIN SELECT RAISE(ABORT,'history failed'); END",
+    )
+    .unwrap();
+    {
+        let tx = c.transaction().unwrap();
+        assert!(change(&tx, json!([{"field":"title","op":"set","value":"不能提交"}])).is_err());
+    }
+    assert_eq!(get(&c, &task.id).updated, version);
+    assert_eq!(count(&c), original);
+}
+
+#[test]
+fn a_monthly_report_queues_once_with_its_own_range_and_creates_no_task() {
+    let c = conn();
+    c.execute("UPDATE schedules SET enabled=0 WHERE id='legacy'", []).unwrap();
+    let schedule=schedule::edit(&c,&json!({"schedule":{"title":"月末汇总","enabled":true,"frequency":"monthly","month_day":31,"time":"18:00","report_period":"1:month"}})).unwrap();
+    c.execute("UPDATE schedules SET active_from=0", []).unwrap();
+    let at = model::deadline_ms("2027-02-28T18:00:00+08:00").unwrap();
+    assert_eq!(schedule::generate(&c, at - 1).unwrap(), 0);
+    assert_eq!(schedule::generate(&c, at).unwrap(), 1);
+    assert_eq!(schedule::generate(&c, at + 1).unwrap(), 0);
+    let (source, name, since, until): (String, String, i64, i64) = c
+        .query_row("SELECT source_id,label,since,until FROM report_jobs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap();
+    assert_eq!(source, schedule["id"]);
+    assert_eq!(name, "月末汇总");
+    assert_eq!((since, until), super::schedule::report_range("1:month", at).unwrap());
+    let gate = || {
+        crate::data::ai::ai_gate(
+            &c,
+            &Config::default(),
+            "report",
+            crate::ai::Mode::Automatic,
+            None,
+            at + 6 * time::HOUR,
+        )
+        .unwrap()
+    };
+    assert!(!gate());
+    c.execute("UPDATE report_jobs SET status='running'", []).unwrap();
+    assert!(gate(), "a due scheduled report may run outside office hours");
+    assert!(edit::list(&c, "1").unwrap().is_empty());
 }

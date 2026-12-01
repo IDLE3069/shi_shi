@@ -11,8 +11,8 @@ use super::{audit, kv, rows, Db};
 use crate::archive::layer::HistoryPage;
 use crate::archive::run::{Batch, Material, Page, PAGE};
 use crate::archive::{
-    new_id, Attempt, Audit, MorningJob, ARCHIVE_CURSOR, ATTEMPT_DAY, LEARNING_CURSOR, MORNING_RECOVERY_ERROR,
-    RECOVERY_ERROR,
+    new_id, Attempt, Audit, ReportJob, ARCHIVE_CURSOR, ATTEMPT_DAY, LEARNING_CURSOR, RECOVERY_ERROR,
+    REPORT_RECOVERY_ERROR,
 };
 use crate::config::Config;
 use crate::prompts::memory;
@@ -52,12 +52,13 @@ pub(crate) fn put_attempt(conn: &Connection, a: &Attempt) -> Result<()> {
     rows::put(conn, "archive_attempts", "id", a)
 }
 
-pub(crate) fn jobs(conn: &Connection) -> Result<Vec<MorningJob>> {
-    rows::all(conn, "SELECT * FROM morning_jobs ORDER BY seq", [])
+#[cfg(test)]
+pub(crate) fn jobs(conn: &Connection) -> Result<Vec<ReportJob>> {
+    rows::all(conn, "SELECT * FROM report_jobs ORDER BY seq", [])
 }
 
-pub(crate) fn put_job(conn: &Connection, j: &MorningJob) -> Result<()> {
-    rows::put(conn, "morning_jobs", "id", j)
+pub(crate) fn put_job(conn: &Connection, j: &ReportJob) -> Result<()> {
+    rows::put(conn, "report_jobs", "id", j)
 }
 
 /// Queue the work-end archive in the boundary transaction. The claim's
@@ -78,24 +79,6 @@ pub(crate) fn queue_end_archive(conn: &Connection, attempt_id: &str, business_da
     Ok(true)
 }
 
-/// Queue a morning report in the work-boundary transaction. The claim id is
-/// the job id, so a claimed day queues once.
-pub(crate) fn queue_morning(conn: &Connection, id: &str, business_day: &str, at: i64) -> Result<()> {
-    if conn.prepare_cached("SELECT 1 FROM morning_jobs WHERE id = ?1")?.exists([id])? {
-        return Ok(());
-    }
-    put_job(
-        conn,
-        &MorningJob {
-            id: id.into(),
-            business_day: business_day.into(),
-            status: "queued".into(),
-            created: at,
-            ..Default::default()
-        },
-    )
-}
-
 // ---- shared reads ----------------------------------------------------------
 
 /// Task evidence as a condition on `task_audit`: the archive kinds plus
@@ -107,7 +90,7 @@ const EVIDENCE: &str = "task_audit.task_id <> '' AND task_audit.kind IN ('ai_cre
 /// Audit rows matching `tail`, the SQL after `WHERE`.
 pub(super) fn audits(conn: &Connection, tail: &str) -> Result<Vec<Audit>> {
     let sql =
-        format!("SELECT seq, time, kind, task_id, detail, change_summary, before, after FROM task_audit WHERE {tail}");
+        format!("SELECT seq, time, kind, task_id, detail, change_summary, before, after FROM audit_history AS task_audit WHERE {tail}");
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map([], audit_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -341,7 +324,6 @@ fn finish_batch(
     after: Value,
 ) -> Result<()> {
     put_report(conn, report)?;
-    truncate(conn)?;
     audit::write(conn, kind, "", detail, &before, &after).map(drop)
 }
 
@@ -415,7 +397,10 @@ fn commit_without_ai(conn: &Connection, b: &Batch, at: i64) -> Result<Value> {
     report["time"] = json!(at);
     report["id"] = json!(new_id());
     report["memory_changes"] = json!(0);
-    match first_report(conn)?.filter(|old| old["ai_summary"].is_object() && old["summary_status"] != "fallback") {
+    match bodies(conn, "WHERE archive=1 ORDER BY seq DESC LIMIT 1", [])?
+        .pop()
+        .filter(|old| old["ai_summary"].is_object() && old["summary_status"] != "fallback")
+    {
         Some(prev) => {
             report["ai_summary"] = prev["ai_summary"].clone();
             report["summary_status"] = json!("reused");
@@ -485,26 +470,32 @@ fn start(conn: &Connection, trigger: &str, business_day: &str, at: i64, existing
 // ---- startup and snapshot --------------------------------------------------
 
 /// Startup recovery, in the caller's transaction: unfinished attempts and
-/// morning jobs of a previous process fail; nothing is replayed.
+/// report jobs of a previous process fail; nothing is replayed.
 pub(crate) fn recover(conn: &Connection) -> Result<()> {
     let at = next_finished(conn, time::now())?;
-    for (table, error) in [("archive_attempts", RECOVERY_ERROR), ("morning_jobs", MORNING_RECOVERY_ERROR)] {
+    for (table, error) in [("archive_attempts", RECOVERY_ERROR), ("report_jobs", REPORT_RECOVERY_ERROR)] {
         let sql = format!(
             "UPDATE {table} SET status = 'failed', error = ?1, finished = ?2 WHERE status IN ('queued', 'running')"
         );
         conn.execute(&sql, params![error, at])?;
     }
+    conn.execute("UPDATE reports SET body=json_set(body,'$.summary_status','interrupted','$.summary_error',?1) WHERE body ->> '$.summary_status'='pending'",[REPORT_RECOVERY_ERROR])?;
+    conn.execute("UPDATE report_rows SET input=NULL WHERE input IS NOT NULL", [])?;
     Ok(())
 }
 
 /// Snapshot keys of the archive domain.
 pub(crate) fn part(conn: &Connection, scope: &Scope, out: &mut Map<String, Value>) -> Result<()> {
     out.insert("archive_attempt".into(), json!(last_attempt(conn)?));
-    out.insert("morning_jobs".into(), json!(jobs(conn)?));
     out.insert("report_outcome".into(), json!(outcome(conn)?));
-    if scope.page == "reports" {
+    if matches!(scope.page.as_str(), "reports" | "archives") {
         out.insert("reports_revision".into(), reports_revision(conn)?.into());
-        out.insert("reports".into(), catalog(conn)?.into());
+        let mut filter = scope.report_filter.clone();
+        filter["archive"] = json!(scope.page == "archives");
+        let page = query(conn, &filter)?;
+        out.insert("reports".into(), page["rows"].clone());
+        out.insert("report_sources".into(), page["sources"].clone());
+        out.insert("reports_more".into(), page["more"].clone());
     }
     if ["prompts", "learning"].contains(&scope.page.as_str()) {
         let count: i64 = conn.query_row("SELECT count(*) FROM advice_revisions", [], |r| r.get(0))?;
@@ -541,9 +532,20 @@ impl Db {
         self.read(move |c| detail(c, &p)).await
     }
 
+    pub async fn delete_report(&self, id: String) -> Result<Value> {
+        self.write(move |tx| {
+            if tx.execute("DELETE FROM reports WHERE id=?1 AND archive=0", [id])? == 0 {
+                crate::bail!("找不到可删除的报表");
+            }
+            after_report_removal(tx)?;
+            Ok(json!(true))
+        })
+        .await
+    }
+
     /// Hourly retention of what archiving has processed.
-    pub async fn prune_archive(&self, days: u32, at: i64) -> Result<bool> {
-        self.write(move |tx| prune(tx, days, at)).await
+    pub async fn prune_archive(&self, days: u32, results: u32, at: i64) -> Result<bool> {
+        self.write(move |tx| prune(tx, days, results, at)).await
     }
 
     /// The time and row key stay fixed while a long record is read in pieces.
@@ -563,7 +565,7 @@ impl Db {
             }
             let updates = format!(
                 "SELECT seq, time, kind, task_id, detail, change_summary, before, after, seq AS row_key
-                FROM task_audit WHERE task_id=?1 AND {EVIDENCE} AND time BETWEEN ?2 AND ?3
+                FROM audit_history AS task_audit WHERE task_id=?1 AND {EVIDENCE} AND time BETWEEN ?2 AND ?3
                 AND (time,seq) <= (?4,?5) AND seq<=?6 ORDER BY time DESC,seq DESC LIMIT 21"
             );
             let messages = "SELECT m.time, m.rowid AS row_key, m.sender, m.text,
@@ -714,31 +716,45 @@ impl Db {
         self.write(move |tx| commit_without_ai(tx, &batch, at)).await
     }
 
-    pub async fn prepare_report(&self, label: String, at: i64) -> Result<Value> {
-        self.write(move |tx| prepare(tx, &label, at)).await
+    pub async fn prepare_report(&self, job: ReportJob, at: i64, details: u32, results: u32) -> Result<Value> {
+        self.write(move |tx| prepare(tx, &job, at, details, results)).await
     }
 
-    /// Transaction B of a report: the finished report replaces its pending
-    /// row, or comes back as the newest when concurrent reports displaced it.
-    /// Only a summary moves the report cursor past its delta.
+    /// A zero-length page checks that a buffered batch still has a report.
+    pub async fn report_input(&self, id: String, offset: usize, limit: usize) -> Result<Vec<(String, Value)>> {
+        self.read(move |c| {
+            require_report(c, &id)?;
+            let mut stmt = c.prepare_cached(
+                "SELECT section,input FROM report_rows WHERE report_id=?1 AND position>=?2 ORDER BY position LIMIT ?3",
+            )?;
+            let page = stmt.query_map(params![id, offset as i64, limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            page.map(|v| {
+                let (section, row) = v?;
+                Ok((section, serde_json::from_str(&row)?))
+            })
+            .collect()
+        })
+        .await
+    }
+
     pub async fn finish_report(&self, mut r: Value) -> Result<Value> {
         self.write(move |tx| {
-            if r["summary_status"] == "done" {
-                kv::set(tx, crate::archive::REPORT_CURSOR, &r["audit_until"])?;
-            }
+            require_report(tx, r["id"].as_str().unwrap())?;
             r["finished"] = json!(next_finished(tx, time::now())?);
             put_report(tx, &r)?;
-            truncate(tx)?;
+            tx.execute("UPDATE report_rows SET input=NULL WHERE report_id=?1", [r["id"].as_str()])?;
             Ok(r)
         })
         .await
     }
 
-    /// Mark the first queued morning job running.
-    pub async fn claim_morning_job(&self) -> Result<Option<MorningJob>> {
+    /// Mark the first queued report job running.
+    pub async fn claim_report_job(&self) -> Result<Option<ReportJob>> {
         self.write(|tx| {
-            let sql = "SELECT * FROM morning_jobs WHERE status = 'queued' ORDER BY seq LIMIT 1";
-            let Some(mut job) = rows::one::<MorningJob>(tx, sql, [])? else { return Ok(None) };
+            let sql = "SELECT * FROM report_jobs WHERE status = 'queued' ORDER BY seq LIMIT 1";
+            let Some(mut job) = rows::one::<ReportJob>(tx, sql, [])? else { return Ok(None) };
             job.status = "running".into();
             put_job(tx, &job)?;
             Ok(Some(job))
@@ -746,8 +762,8 @@ impl Db {
         .await
     }
 
-    /// Store a finished morning job; without a report time it finishes now.
-    pub async fn finish_morning_job(&self, mut job: MorningJob, finished: i64) -> Result<MorningJob> {
+    /// Use the generated report’s completion time for its scheduled job.
+    pub async fn finish_report_job(&self, mut job: ReportJob, finished: i64) -> Result<ReportJob> {
         self.write(move |tx| {
             job.finished = if finished > 0 { finished } else { next_finished(tx, time::now())? };
             put_job(tx, &job)?;

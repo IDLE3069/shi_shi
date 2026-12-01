@@ -119,7 +119,7 @@ impl Source<'_> {
     }
 
     fn update(&self, seq: i64) -> Option<Value> {
-        let sql = "SELECT time, kind, task_id, before, after FROM task_audit WHERE seq = ?1";
+        let sql = "SELECT time, kind, task_id, before, after FROM audit_history WHERE seq = ?1";
         let row = self.conn.query_row(sql, [seq], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?))
         });

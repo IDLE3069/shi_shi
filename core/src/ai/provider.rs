@@ -306,6 +306,14 @@ pub fn tool_loop(
     let mut handler = Tools { job, context, degraded: false, native };
     let effort = &job.route.effort;
     let prepared = &job.prepared;
+    let wait = |delay| {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                _ = job.cancel.cancelled() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
+        })
+    };
     let request = AnalyzeRequest {
         model,
         reasoning_effort: (!effort.is_empty()).then_some(effort.as_str()),
@@ -314,6 +322,7 @@ pub fn tool_loop(
         credential: secret,
         cancel: job.flag(),
         timeout: job.timeout(),
+        reconnect: (!native && job.kind == "archive").then_some(&wait),
         tools: &prepared.definitions,
         tool_handler: &mut handler,
         input_limit: job.input_limit,
@@ -383,6 +392,8 @@ pub fn api_error(e: &ApiError) -> String {
             "；供应商拒绝请求参数，请核对模型、推理强度、工具及结构化输出支持。未自动丢弃参数，未应用本次结果"
         }
         (ApiErrorKind::Refusal, _) => "；供应商拒答，未应用本次结果；请查看本地调用详情并核对输入范围",
+        (ApiErrorKind::IncompleteStream, _) => "；响应流在完整结果返回前结束，请检查网络或网关连接时限后再试",
+        (ApiErrorKind::Truncated, _) => "；模型已达到输出上限，可缩小单批输入或降低推理强度后重试",
         (ApiErrorKind::HttpStatus, Some(504)) => {
             "；上游网关等待超时；延长本地 AI 总时限不能延长网关期限，未应用本次结果"
         }

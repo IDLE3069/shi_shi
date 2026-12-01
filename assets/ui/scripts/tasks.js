@@ -1,8 +1,9 @@
-const reviewPages = ['reports', 'schedules', 'learning'];
+const reviewPages = ['reports', 'archives', 'schedules', 'learning'];
 let reviewSection = 'reports';
 function reviewTabs() {
   const tabs = [
-    ['reports', '报表与归档'],
+    ['reports', '报表'],
+    ['archives', '归档'],
     ['schedules', '定时事项'],
     ['learning', '迭代建议'],
   ];
@@ -109,7 +110,7 @@ function status() {
   $('#side-status').title = `${scanLabel} · ${pendingLabel}`;
   const phase = statusPhase();
   updateStatusBar(
-    `<span class="phase-label" data-preserve-content></span>${contextIncomplete ? '<button class="quiet context-warning" data-page="logs" title="已采用分析结果，但补查覆盖不完整">补查覆盖不完整</button>' : ''}${state.ai_busy ? `<button class="quiet" data-action="ai-interrupt" data-request-id="${esc(state.ai_request_id || '')}" ${state.ai_cancelling ? 'disabled' : ''}>${state.ai_cancelling ? '正在中断…' : '中断本次 AI'}</button><button class="ai-live quiet" data-ai-live title="查看 AI 实时进度" aria-label="查看 AI 实时进度"><span class="live-dot"></span><span data-live-line data-preserve-content></span></button>` : `<span class="status-time">最近事项分析 ${esc(state.last_analysis_success_at ? date(state.last_analysis_success_at) : '尚未分析')}</span>`}${state.ai_busy ? '<span class="token-speed status-speed" data-status-speed data-preserve-content hidden></span>' : ''}${state.last_error ? `<button class="status-error quiet" data-page="logs" title="${esc(state.last_error)}">处理失败 · 查看原因</button>` : ''}${state.report_outcome?.status === 'failed' ? `<button class="status-error quiet" data-page="reports" title="${esc(state.report_outcome.error)}">${esc(state.report_outcome.label)}失败</button>` : ''}<button class="quiet backlog-trigger" data-action="backlog" aria-expanded="false" aria-controls="backlog-panel" title="管理待分析消息">${pendingMessageLabel()}</button>`,
+    `<span class="phase-label" data-preserve-content></span>${contextIncomplete ? '<button class="quiet context-warning" data-page="logs" title="已采用分析结果，但补查覆盖不完整">补查覆盖不完整</button>' : ''}${state.ai_busy ? `<button class="quiet" data-action="ai-interrupt" data-request-id="${esc(state.ai_request_id || '')}" ${state.ai_cancelling ? 'disabled' : ''}>${state.ai_cancelling ? '正在中断…' : '中断本次 AI'}</button><button class="ai-live quiet" data-ai-live title="查看 AI 实时进度" aria-label="查看 AI 实时进度"><span class="live-dot"></span><span data-live-line data-preserve-content></span></button>` : `<span class="status-time">最近事项分析 ${esc(state.last_analysis_success_at ? date(state.last_analysis_success_at) : '尚未分析')}</span>`}${state.ai_busy ? '<span class="token-speed status-speed" data-status-speed data-preserve-content hidden></span>' : ''}${state.last_error ? `<button class="status-error quiet" data-page="logs" title="${esc(state.last_error)}">处理失败 · 查看原因</button>` : ''}${state.report_outcome?.status === 'failed' ? `<button class="status-error quiet" data-page="${state.report_outcome.kind === 'archive' ? 'archives' : 'reports'}" title="${esc(state.report_outcome.error)}">${esc(state.report_outcome.label)}失败</button>` : ''}<button class="quiet backlog-trigger" data-action="backlog" aria-expanded="false" aria-controls="backlog-panel" title="管理待分析消息">${pendingMessageLabel()}</button>`,
     phase,
   );
 }
@@ -151,11 +152,12 @@ function render(nextKey) {
   motionText($('#page-title'), names[page]);
   const subtitles = {
     tasks: `${state.open_task_count} 项未完成`,
-    schedules: '每日或每周，到点自动生成待处理事项',
+    schedules: '每日、每周或每月，到点生成事项或报表',
     inbox: '查询完整消息缓存 · 支持时间排序与搜索',
     tools: '管理AI可调用的本地工具',
     logs: '判断依据、人工修改、用量和错误记录',
-    reports: `工作 ${state.config.work_start}–${state.config.work_end} · 下班后一次汇总与归档`,
+    reports: '按时段生成和查询事项报表',
+    archives: `工作 ${state.config.work_start}–${state.config.work_end} · 下班后一次汇总与归档`,
     learning: '从你的修正和处置记录中生成，由你确认后采用',
   };
   motionText($('#page-subtitle'), subtitles[page] || '');
@@ -165,7 +167,8 @@ function render(nextKey) {
     tasks: `<button class="icon-button" aria-label="刷新并分析" title="读取并分析消息；手动操作不受工作时段限制" data-action="scan" aria-busy="${scanAndAnalyzeBusy}" ${scanAndAnalyzeBusy ? 'disabled' : ''}><span class="refresh-glyph ${scanAndAnalyzeBusy ? 'rotating' : ''}">${icon('refresh')}</span></button><button class="primary" data-action="new">${icon('add')}新建事项</button>`,
     schedules: '<button class="primary" data-action="new-schedule">＋ 新建定时事项</button>',
     inbox: `<button data-action="refresh-messages" title="读取新增消息" aria-busy="${scanBusy}" ${scanBusy ? 'disabled' : ''}>刷新</button><button data-action="analyze">分析待处理消息</button>`,
-    reports:
+    reports: '<button class="primary" data-action="new-report">生成报表</button>',
+    archives:
       '<button data-action="archive-history">归档版本</button><button class="primary" data-action="archive" title="归档已结束事项，并用一次 AI 调用完成汇总与归档记忆维护；手动操作不受工作时段限制">手动归档</button>',
     learning: '<button data-action="learn">生成判断规则建议</button>',
     sources: '',
@@ -191,6 +194,7 @@ function render(nextKey) {
     inbox: renderInbox,
     logs: renderLogs,
     reports: renderReports,
+    archives: renderReports,
   };
   return (renderers[page] || renderLearning)();
 }

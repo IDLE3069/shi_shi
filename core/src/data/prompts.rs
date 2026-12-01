@@ -429,7 +429,7 @@ fn ai_accuracy(conn: &Connection, since: i64) -> Result<Value> {
     const FIELDS: [&str; 8] = ["title", "description", "status", "blocker", "waiting_for", "due", "tags", "evidence"];
     let sql = format!(
         "SELECT a.kind, m.kind, m.before, m.after FROM task_audit a
-         LEFT JOIN task_audit m ON m.seq = (
+         LEFT JOIN audit_history m ON m.seq = (
              SELECT min(x.seq) FROM task_audit x
              WHERE x.task_id = a.task_id AND x.seq > a.seq AND x.kind IN ('manual_edit', 'manual_ai_edit', 'merge')
                AND NOT EXISTS (SELECT 1 FROM task_audit n WHERE n.task_id = a.task_id

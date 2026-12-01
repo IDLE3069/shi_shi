@@ -1,3 +1,21 @@
+const reportFilter = {query:'', from:'', to:'', offset:0, source:null};
+let archiveOffset = 0;
+function reportSearch() {
+  const source = reportFilter.source;
+  return `<form id="report-search" class="row compact-fields">
+    <input name="query" type="search" aria-label="报表关键词" placeholder="名称或正文" value="${esc(reportFilter.query)}">
+    <label>从 <input name="from" type="date" aria-label="生成开始日期" value="${esc(reportFilter.from)}"></label>
+    <label>至 <input name="to" type="date" aria-label="生成结束日期" value="${esc(reportFilter.to)}"></label>
+    <select name="source" aria-label="生成来源"><option value="*">全部来源</option><option value="" ${source === '' ? 'selected' : ''}>手动生成</option>${state.report_sources.map(s => `<option value="${esc(s.id)}" ${source === s.id ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}</select>
+    <button type="submit">查询</button></form>`;
+}
+document.addEventListener('submit', event => {
+  if (event.target.id !== 'report-search') return;
+  event.preventDefault();
+  const fields = Object.fromEntries(new FormData(event.target));
+  Object.assign(reportFilter, fields, {source:fields.source === '*' ? null : fields.source, offset:0});
+  void refreshState(true);
+});
 let archiveBannerTimer = null,
   reportViewRevision = null;
 const reportViews = new Map(),
@@ -29,7 +47,7 @@ function reportRows(section, rows, offset = 0) {
       if (section === 'tasks')
         return `<div class="source"><div class="row">${historicalTagBadges(row)}<span>${esc(row.title)}</span>${statusBadge(row)}</div>${row.waiting_for ? `<p>等待${esc(row.waiting_for)}</p>` : ''}${row.archive_note ? `<div class="archive-note"><span class="helper">归档备注</span><p>${esc(row.archive_note)}</p></div>` : ''}</div>`;
       if (section === 'delta')
-        return `<div class="source"><span class="tiny">${esc(date(row.time))}</span><p>${esc(row.detail)}</p></div>`;
+        return `<div class="source"><span class="tiny">${esc(date(row.time))}</span><p>${esc(row.detail)} ${esc(row.change_summary)}</p></div>`;
       if (section === 'suggestions')
         return `<div class="source"><div class="row">${esc(row.title)}<span class="badge ${row.active ? 'green' : ''}">${row.active ? '已启用' : '待处理 · 持续保留'}</span></div><p>${esc(row.rule)}</p></div>`;
       return `<div class="source"><b>第${offset + i + 1}批</b><p>${esc(row.summary)}</p>${['completed', 'attention', 'next_steps'].map((k) => (row[k] || []).map((v) => `<p>${esc(v)}</p>`).join('')).join('')}</div>`;
@@ -48,7 +66,7 @@ function reportPart(r, section, title, unit) {
 function reportCard(r) {
   const ai = r.ai_summary,
     count = (status) => r.status_counts?.[status] ?? 0;
-  return `<div class="report-body">${r.remaining_events ? `<p class="helper archive-coverage">本批已提交，仍有${r.remaining_events}条变更待处理；请以最近一次归档状态为准。</p>` : ''}${r.delta_omitted ? `<p class="helper">变更超出输入上限，最早的${r.delta_omitted}条未交给AI汇总。</p>` : ''}<p class="helper">本批归档${r.archived_tasks || 0}个事项${r.skipped_tasks ? ` · ${r.skipped_tasks}个事项处理期间发生变化，保留到下次归档` : ''}</p><div class="report-counts"><span><b>${count('待处理')}</b> 待处理</span><span><b>${count('处理中')}</b> 处理中</span><span><b>${count('已完成')}</b> 已完成</span><span>${reportCount(r, 'delta')}条新增变更</span></div><section class="report-summary"><div class="row"><h3>AI汇总</h3><span class="tiny">${r.summary_status === 'reused' ? '无新增变化 · 沿用上次汇总' : ''}</span></div>${
+  return `<div class="report-body">${r.remaining_events ? `<p class="helper archive-coverage">本批已提交，仍有${r.remaining_events}条变更待处理；请以最近一次归档状态为准。</p>` : ''}${r.delta_omitted ? `<p class="helper">变更超出输入上限，最早的${r.delta_omitted}条未交给AI汇总。</p>` : ''}${r.since ? `<p class="helper">统计时段 ${esc(date(r.since))} 至 ${esc(date(r.until - 1))}${r.since < r.history_since ? ` · ${esc(date(r.history_since))}之前的历史未完整保留` : ''}${r.since < r.detail_since ? ` · ${esc(date(r.detail_since))}之前按留存的变更摘要汇总` : ''}</p>` : ''}<p class="helper" ${page === 'reports' ? 'hidden' : ''}>本批归档${r.archived_tasks || 0}个事项${r.skipped_tasks ? ` · ${r.skipped_tasks}个事项处理期间发生变化，保留到下次归档` : ''}</p><div class="report-counts"><span><b>${count('待处理')}</b> 待处理</span><span><b>${count('处理中')}</b> 处理中</span><span><b>${count('已完成')}</b> 已完成</span><span>${reportCount(r, 'delta')}条新增变更</span></div><section class="report-summary"><div class="row"><h3>AI汇总</h3><span class="tiny">${r.summary_status === 'reused' ? '无新增变化 · 沿用上次汇总' : ''}</span></div>${
     ai
       ? `<p class="summary-lead">${esc(ai.summary)}</p><div class="report-columns">${[
           ['completed', '已完成', 'green'],
@@ -61,8 +79,8 @@ function reportCard(r) {
               `<div><h3><span class="badge ${color}">${label}</span></h3><ul>${ai[k].map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>`,
           )
           .join('')}</div>`
-      : `<p class="muted">${r.summary_status === 'interrupted' ? '本次归档分析已中断，可点击“手动归档”重新执行。' : r.summary_status === 'pending' ? '尚未完成，可手动归档重新生成。' : r.summary_status === 'failed' ? `汇总失败：${esc(r.summary_error)}` : esc(r.summary_error || '该历史报表没有AI汇总，可生成新报表。')}</p>`
-  }</section>${reportCount(r, 'batch_summaries') > 1 ? reportPart(r, 'batch_summaries', '本次前面批次的汇总', '批') : ''}${reportPart(r, 'tasks', '事项明细', '项')}${reportPart(r, 'suggestions', '持续跟踪的优化建议', '条')}${reportPart(r, 'delta', '本次增量记录', '条')}<div class="helper">消息扫描至${r.data_until ? esc(date(r.data_until)) : '尚未扫描'} · 待分析${r.pending_analysis || 0}条${r.previous_report?.time ? ` · 接续${esc(date(r.previous_report.time))}的汇总` : ''}</div></div>`;
+      : `<p class="muted">${r.summary_status === 'interrupted' ? '本次生成已中断。' : r.summary_status === 'pending' ? '尚未完成。' : r.summary_status === 'failed' ? `汇总失败：${esc(r.summary_error)}` : esc(r.summary_error || '该历史报表没有AI汇总，可生成新报表。')}</p>`
+  }</section>${reportCount(r, 'batch_summaries') > 1 ? reportPart(r, 'batch_summaries', '本次前面批次的汇总', '批') : ''}${reportPart(r, 'tasks', '事项明细', '项')}${reportPart(r, 'suggestions', '持续跟踪的优化建议', '条')}${reportPart(r, 'delta', '本次增量记录', '条')}<div class="helper" ${page === 'reports' ? 'hidden' : ''}>消息扫描至${r.data_until ? esc(date(r.data_until)) : '尚未扫描'} · 待分析${r.pending_analysis || 0}条${r.previous_report?.time ? ` · 接续${esc(date(r.previous_report.time))}的汇总` : ''}</div></div>`;
 }
 function reportBodyContent(r, view) {
   if (view.summary)
@@ -72,7 +90,7 @@ function reportBodyContent(r, view) {
     : '<p class="helper report-loading" role="status">正在读取汇总…</p>';
 }
 function updateReportBody(id) {
-  if (page !== 'reports') return;
+  if (!['reports','archives'].includes(page)) return;
   const r = state.reports.find((r) => r.id === id),
     host = document.querySelector(`[data-report-body="${CSS.escape(id)}"]`);
   if (r && host) setHtml(host, reportBodyContent(r, reportView(r)), { animate: false });
@@ -149,13 +167,6 @@ function ensureReportParts(r) {
 }
 function visibleArchiveAttempt(attempt, at = Date.now()) {
   if (!attempt) return false;
-  const outcome = state.report_outcome;
-  if (
-    ['failed', 'succeeded'].includes(attempt.status) &&
-    outcome &&
-    (outcome.kind !== 'archive' || outcome.id !== attempt.id)
-  )
-    return false;
   if (attempt.status !== 'succeeded') return true;
   const finished = Number(attempt.finished),
     day = (t) => new Date(t).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
@@ -179,6 +190,15 @@ function renderReports() {
   }
   const reports = state.reports || [],
     ids = new Set(reports.map((r) => r.id));
+  if (page === 'reports' && !reports.length) {
+    const missingSource = reportFilter.source && !state.report_sources.some(s => s.id === reportFilter.source);
+    if (missingSource || reportFilter.offset) {
+      if (missingSource) reportFilter.source = null;
+      reportFilter.offset = missingSource ? 0 : reportFilter.offset - 30;
+      void refreshState(true);
+      return;
+    }
+  }
   for (const id of reportViews.keys()) if (!ids.has(id)) reportViews.delete(id);
   if (reports.length) {
     const view = reportView(reports[0]);
@@ -188,12 +208,12 @@ function renderReports() {
   for (const key of reportOpened)
     if (!reports.some((r) => key === r.id || key.startsWith(r.id + ':'))) reportOpened.delete(key);
   const attempt = state.archive_attempt,
-    visible = visibleArchiveAttempt(attempt);
+    visible = page === 'archives' && visibleArchiveAttempt(attempt);
   if (visible && attempt.status === 'succeeded') {
     const midnight = (Math.floor((Date.now() + 28800000) / 86400000) + 1) * 86400000 - 28800000;
     archiveBannerTimer = setTimeout(
       () => {
-        if (page === 'reports') renderReports();
+        if (page === 'archives') renderReports();
       },
       Math.max(1, Math.min(attempt.finished + 300000, midnight) - Date.now()),
     );
@@ -208,25 +228,27 @@ function renderReports() {
       reports[0]?.summary_status === 'failed' &&
       reports[0].summary_error === outcome?.error,
     failure =
-      outcome?.status === 'failed' && !shown && !(visible && outcome.kind === 'archive' && outcome.id === attempt.id)
+      (page === 'archives') === (outcome?.kind === 'archive') && outcome?.status === 'failed' && !shown && !(visible && outcome.kind === 'archive' && outcome.id === attempt.id)
         ? `<div class="box error-box report-failure"><b>${esc(outcome.label)}失败</b>${outcome.error ? `<p>${esc(outcome.error)}</p>` : ''}<p class="tiny">${esc(date(outcome.finished))}</p></div>`
         : '';
   setHtml(
     '#view',
-    `<div class="page report-page">${reviewTabs()}${failure}${banner}${
+    `<div class="page report-page">${reviewTabs()}${page === 'reports' ? reportSearch() : ''}${failure}${banner}${
       reports.length
         ? reports
             .map((r, i) => {
               const id = r.id,
                 view = reportView(r),
-                body = `<div data-report-body="${esc(id)}">${i === 0 || reportOpened.has(id) ? reportBodyContent(r, view) : ''}</div>`;
-              return i === 0
-                ? `<article class="report-card" data-report-key="${esc(id)}"><header><div class="tiny">最新汇总</div><h2>${esc(r.label)} <span>${esc(r.date)}</span></h2><time>${esc(date(r.time))}</time></header>${body}</article>`
-                : `<details class="report-card report-history" data-report-key="${esc(id)}" ${reportOpened.has(id) ? 'open' : ''}><summary><span>${esc(r.label)}</span><time>${esc(date(r.time))}</time></summary>${body}</details>`;
+                body = `<div data-report-body="${esc(id)}">${i === 0 || reportOpened.has(id) ? reportBodyContent(r, view) : ''}</div>`,
+                remove = page === 'reports' ? `<button class="quiet small" data-report-remove="${esc(id)}" aria-label="删除《${esc(r.label)}》（${esc(date(r.time))}）">删除</button>` : '',
+                content = i === 0
+                  ? `<header><div class="tiny">最新汇总</div><h2>${esc(r.label)} <span>${esc(r.date)}</span></h2><time>${esc(date(r.time))}</time></header>${body}`
+                  : `<details class="report-history" data-report-id="${esc(id)}" ${reportOpened.has(id) ? 'open' : ''}><summary><span>${esc(r.label)}</span><time>${esc(date(r.time))}</time></summary>${body}</details>`;
+              return `<article class="report-card" data-report-key="${esc(id)}">${remove}${content}</article>`;
             })
             .join('')
-        : empty('暂无归档汇总', '点击“手动归档”保存已结束事项并调用AI分析；自动执行时间可在设置中调整。')
-    }</div>`,
+        : page === 'reports' ? empty('没有匹配的报表','可以调整筛选条件，或生成一份报表。') : empty('暂无归档汇总', '点击“手动归档”保存已结束事项并调用AI分析；自动执行时间可在设置中调整。')
+    }${(page === 'archives' ? archiveOffset : reportFilter.offset) || state.reports_more ? `<div class="row"><button data-action="report-prev" ${(page === 'archives' ? archiveOffset : reportFilter.offset) === 0 ? 'disabled' : ''}>上一页</button><button data-action="report-next" ${state.reports_more ? '' : 'disabled'}>下一页</button></div>` : ''}</div>`,
     { animate: false },
   );
   for (const [index, r] of reports.entries())
@@ -240,9 +262,9 @@ document.addEventListener(
   'toggle',
   (event) => {
     const el = event.target;
-    if (page !== 'reports' || !el.isConnected || !el.matches('.report-history,.report-disclosure[data-report-section]'))
+    if (!['reports','archives'].includes(page) || !el.isConnected || !el.matches('.report-history,.report-disclosure[data-report-section]'))
       return;
-    const id = el.dataset.reportId || el.dataset.reportKey,
+    const id = el.dataset.reportId,
       r = state.reports.find((r) => r.id === id);
     if (!r) return;
     const section = el.dataset.reportSection,

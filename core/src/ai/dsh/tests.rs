@@ -13,7 +13,7 @@ fn refusal_is_explicit_but_unknown_internal_errors_stay_unknown() {
 #[test]
 fn model_routes_keep_opaque_values_and_default_plain_ids() {
     assert_eq!(model_route("[\"fixture\",\"model\"]"), ("fixture".into(), "model".into()));
-    assert_eq!(model_route("deepseek-v9"), ("deepseek-account".into(), "deepseek-v9".into()));
+    assert_eq!(model_route("fixture-model"), (String::new(), "fixture-model".into()));
     assert_eq!(usage(None), Value::Null);
 }
 

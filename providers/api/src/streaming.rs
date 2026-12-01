@@ -1,7 +1,7 @@
 //! SSE assembly of one streamed reply, Chat Completions or Responses, into
-//! the Chat message a non-streaming reply would carry. A server that answers
-//! with plain JSON instead of SSE is accepted as is.
+//! the Chat message used by the tool loop. Responses can also return plain JSON.
 
+use crate::openai::{ApiErrorKind, Wire};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -39,28 +39,36 @@ pub(crate) struct StreamCollector {
     tools: BTreeMap<u64, [String; 3]>,
     finish: Option<String>,
     usage: Option<Value>,
+    /// Standard Responses supplies the replayable items in its terminal payload.
+    output: Option<Vec<Value>>,
     output_base: Option<u64>,
     /// Responses events (`response.*`) instead of Chat chunks.
     responses: bool,
     done: bool,
+    reasoning_started: bool,
     first_token: Option<Instant>,
 }
 
 impl StreamCollector {
-    pub fn new(output_base: Option<u64>, responses: bool) -> Self {
-        Self { output_base, responses, ..Self::default() }
+    pub fn new(output_base: Option<u64>, wire: &Wire) -> Self {
+        Self {
+            output_base,
+            responses: !matches!(wire, Wire::Chat),
+            output: matches!(wire, Wire::Responses).then(Vec::new),
+            ..Self::default()
+        }
     }
 
-    pub fn push(&mut self, bytes: &[u8], event: &mut dyn FnMut(ApiEvent)) -> Result<(), ()> {
+    pub fn push(&mut self, bytes: &[u8], event: &mut dyn FnMut(ApiEvent)) -> Result<bool, ()> {
         self.pending.extend_from_slice(bytes);
         if self.json.is_none() {
             match self.pending.iter().find(|b| !b.is_ascii_whitespace()) {
                 Some(b) => self.json = Some(*b == b'{'),
-                None => return Ok(()),
+                None => return Ok(true),
             }
         }
         if self.json == Some(true) {
-            return Ok(());
+            return Ok(true);
         }
         while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
@@ -69,13 +77,16 @@ impl StreamCollector {
                 if !self.data.is_empty() {
                     let data = std::mem::take(&mut self.data);
                     self.accept(data.trim_end_matches('\n'), event)?;
+                    if self.done {
+                        return Ok(false);
+                    }
                 }
             } else if let Some(data) = line.strip_prefix("data:") {
                 self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
                 self.data.push('\n');
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn accept(&mut self, data: &str, event: &mut dyn FnMut(ApiEvent)) -> Result<(), ()> {
@@ -83,13 +94,13 @@ impl StreamCollector {
             self.done = true;
             return Ok(());
         }
-        let v: Value = serde_json::from_str(data).map_err(|_| ())?;
+        let mut v: Value = serde_json::from_str(data).map_err(|_| ())?;
         event(ApiEvent::Response(v.clone()));
         if self.done || !v["error"].is_null() {
             return Err(());
         }
         if self.responses {
-            return self.response_event(&v, event);
+            return self.response_event(&mut v, event);
         }
         let choice = &v["choices"][0];
         if let Some(reason) = choice["finish_reason"].as_str() {
@@ -126,15 +137,26 @@ impl StreamCollector {
 
     fn text(&mut self, i: usize, kind: &'static str, text: &str, event: &mut dyn FnMut(ApiEvent)) {
         if !text.is_empty() {
-            self.text[i].push_str(text);
+            if self.output.is_none() {
+                self.text[i].push_str(text);
+            }
             self.first_token.get_or_insert_with(Instant::now);
             event(ApiEvent::Text { kind, text: text.into() });
         }
     }
 
     /// One Responses event (magpie's `responses.go` reads the same set).
-    fn response_event(&mut self, v: &Value, event: &mut dyn FnMut(ApiEvent)) -> Result<(), ()> {
+    fn response_event(&mut self, v: &mut Value, event: &mut dyn FnMut(ApiEvent)) -> Result<(), ()> {
         let slot = match v["type"].as_str().unwrap_or("") {
+            "response.created" => {
+                event(ApiEvent::Phase("已收到首包"));
+                None
+            }
+            "response.output_item.added" if !self.reasoning_started && v["item"]["type"] == "reasoning" => {
+                self.reasoning_started = true;
+                event(ApiEvent::Phase("模型正在推理"));
+                None
+            }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => Some((0, "reasoning")),
             "response.output_text.delta" => Some((1, "content")),
             "response.refusal.delta" => Some((2, "refusal")),
@@ -142,29 +164,13 @@ impl StreamCollector {
                 receiving_tool(event);
                 None
             }
-            "response.output_item.done" if v["item"]["type"] == "function_call" => {
-                let item = &v["item"];
-                let field = |k: &str| item[k].as_str().unwrap_or("").to_owned();
-                self.tools.insert(self.tools.len() as u64, [field("call_id"), field("name"), field("arguments")]);
+            "response.output_item.done" if self.output.is_none() && v["item"]["type"] == "function_call" => {
+                self.response_tool(&v["item"]);
                 None
             }
             kind @ ("response.completed" | "response.incomplete") => {
-                let r = &v["response"];
-                let u = &r["usage"];
-                if u.is_object() {
-                    self.usage = Some(json!({"prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],
-                        "total_tokens":u["total_tokens"],"prompt_tokens_details":{"cached_tokens":u["input_tokens_details"]["cached_tokens"]}}));
-                }
-                self.finish = Some(
-                    match (kind, r["incomplete_details"]["reason"].as_str()) {
-                        ("response.incomplete", Some("content_filter")) => "content_filter",
-                        ("response.incomplete", _) => "length",
-                        _ if !self.tools.is_empty() => "tool_calls",
-                        _ => "stop",
-                    }
-                    .into(),
-                );
-                self.done = true;
+                let incomplete = kind == "response.incomplete";
+                self.complete_response(&mut v["response"], incomplete)?;
                 None
             }
             "response.failed" | "error" => return Err(()),
@@ -176,19 +182,75 @@ impl StreamCollector {
         Ok(())
     }
 
+    fn response_tool(&mut self, item: &Value) {
+        let field = |k: &str| item[k].as_str().unwrap_or("").to_owned();
+        self.tools.insert(self.tools.len() as u64, [field("call_id"), field("name"), field("arguments")]);
+    }
+
+    fn complete_response(&mut self, response: &mut Value, incomplete: bool) -> Result<(), ()> {
+        if self.output.is_some() {
+            let output = response.get_mut("output").and_then(Value::as_array_mut).ok_or(())?;
+            for item in output.iter() {
+                match item["type"].as_str() {
+                    Some("function_call") => self.response_tool(item),
+                    Some("message") => {
+                        for part in item["content"].as_array().ok_or(())? {
+                            match part["type"].as_str() {
+                                Some("output_text") => self.text[1].push_str(part["text"].as_str().ok_or(())?),
+                                Some("refusal") => self.text[2].push_str(part["refusal"].as_str().ok_or(())?),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.output = Some(std::mem::take(output));
+        }
+        let u = &response["usage"];
+        if u.is_object() {
+            self.usage = Some(json!({"prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],
+                "total_tokens":u["total_tokens"],"prompt_tokens_details":{"cached_tokens":u["input_tokens_details"]["cached_tokens"]}}));
+        }
+        self.finish = Some(
+            match (incomplete, response["incomplete_details"]["reason"].as_str()) {
+                (true, Some("content_filter")) => "content_filter",
+                (true, Some("max_output_tokens")) => "length",
+                (true, _) => return Err(()),
+                _ if !self.tools.is_empty() => "tool_calls",
+                _ => "stop",
+            }
+            .into(),
+        );
+        self.done = true;
+        Ok(())
+    }
+
     pub fn usage(&self) -> Option<&Value> {
         self.usage.as_ref()
     }
 
-    /// The assembled reply; `Err` when the stream ended early.
-    pub fn finish(self, event: &mut dyn FnMut(ApiEvent)) -> Result<Value, ()> {
-        if self.json == Some(true) {
-            let v: Value = serde_json::from_slice(&self.pending).map_err(|_| ())?;
+    /// Only a terminal event can commit a streamed reply.
+    pub fn finish(
+        mut self,
+        body: Option<&[u8]>,
+        event: &mut dyn FnMut(ApiEvent),
+    ) -> Result<(Value, Option<Value>), ApiErrorKind> {
+        if let Some(data) = body.or_else(|| (self.json == Some(true)).then_some(self.pending.as_slice())) {
+            let mut v: Value = serde_json::from_slice(data).map_err(|_| ApiErrorKind::MalformedResponse)?;
             event(ApiEvent::Response(v.clone()));
-            return Ok(v);
+            if self.output.is_none() {
+                return Ok((v, None));
+            }
+            let incomplete = match v["status"].as_str() {
+                Some("completed") => false,
+                Some("incomplete") => true,
+                _ => return Err(ApiErrorKind::MalformedResponse),
+            };
+            self.complete_response(&mut v, incomplete).or(Err(ApiErrorKind::MalformedResponse))?;
         }
         if !self.done || self.finish.is_none() || !self.data.is_empty() {
-            return Err(());
+            return Err(ApiErrorKind::IncompleteStream);
         }
         let [reasoning, content, refusal] = self.text;
         let mut message = json!({"role":"assistant","content":content,"reasoning_content":reasoning});
@@ -204,7 +266,10 @@ impl StreamCollector {
             output_tokens: self.usage.as_ref().and_then(|u| u["completion_tokens"].as_u64()),
             decode_ms: self.first_token.map(|t| t.elapsed().as_millis() as u64),
         });
-        Ok(json!({"choices":[{"message":message,"finish_reason":self.finish}],"usage":self.usage}))
+        Ok((
+            json!({"choices":[{"message":message,"finish_reason":self.finish}],"usage":self.usage}),
+            self.output.map(Value::Array),
+        ))
     }
 }
 

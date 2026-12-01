@@ -561,7 +561,7 @@ fn evidence_rooms(conn: &Connection) -> Result<BTreeMap<String, BTreeSet<(String
 
 /// Manual corrections, merges and undos of live tasks, newest first.
 fn manual_history(conn: &Connection) -> Result<Vec<Value>> {
-    let sql = "SELECT a.task_id, a.time, a.kind, a.detail, a.before, a.after FROM task_audit a \
+    let sql = "SELECT a.task_id, a.time, a.kind, a.detail, a.before, a.after FROM audit_history a \
                JOIN tasks t ON t.id = a.task_id AND t.archived = 0 AND t.merged_into = '' AND t.generation = '' \
                WHERE a.kind LIKE 'manual%' OR a.kind IN ('merge', 'undo') ORDER BY a.time DESC, a.seq DESC";
     let rows = rows::objects(conn, sql, [], &json!({"before": null, "after": null}))?;

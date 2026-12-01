@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::sync::Semaphore;
 
 pub use crate::ai::invoke::Measured;
 use crate::ai::prompt::require_purpose;
@@ -37,15 +38,13 @@ use crate::tasks::rules;
 use crate::{time, Config, Ctx, Error, Result};
 
 pub const METHODS: &[&str] =
-    &["report", "archive", "archive_history", "archive_version", "archive_rollback", "report_detail"];
+    &["report", "archive", "archive_history", "archive_version", "archive_rollback", "report_detail", "report_delete"];
 
 pub const RECOVERY_ERROR: &str = "重启中断：未完成批次保留，已提交批次不回滚；等待手动归档，不会自动重试";
-pub const MORNING_RECOVERY_ERROR: &str = "重启中断，请手动生成报表";
+pub const REPORT_RECOVERY_ERROR: &str = "重启中断，请手动生成报表";
 
 /// Audit `seq` the archive model has processed up to (inclusive).
 pub const ARCHIVE_CURSOR: &str = "archive_ai_cursor";
-/// Audit `seq` the last report covered (inclusive).
-pub const REPORT_CURSOR: &str = "report_cursor";
 /// Audit `seq` learning has seen (inclusive); archive moves it forward.
 pub const LEARNING_CURSOR: &str = "learning_cursor";
 pub const ATTEMPT_DAY: &str = "archive_attempt_day";
@@ -62,12 +61,16 @@ pub enum Mode {
 }
 
 /// In-memory state of the archive domain.
-#[derive(Default)]
 pub struct Runtime {
     /// An archive attempt is running in this process.
     pub(crate) archive_busy: AtomicBool,
-    /// A report summary is being generated.
-    pub(crate) summary_busy: AtomicBool,
+    summary_slot: Semaphore,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self { archive_busy: AtomicBool::new(false), summary_slot: Semaphore::new(1) }
+    }
 }
 
 // ---- model interface -----------------------------------------------------
@@ -113,7 +116,7 @@ pub(crate) async fn ask(ctx: &Ctx, model: &dyn Model, request: Measured<Prepared
 /// An archive or report is under way; automatic analysis yields to it.
 pub fn running(ctx: &Ctx) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
-    ctx.archive.archive_busy.load(SeqCst) || ctx.archive.summary_busy.load(SeqCst)
+    ctx.archive.archive_busy.load(SeqCst) || ctx.archive.summary_slot.available_permits() == 0
 }
 
 /// Other AI work must not start while an archive runs or is queued.
@@ -164,7 +167,11 @@ impl Attempt {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct MorningJob {
+pub struct ReportJob {
+    pub source_id: String,
+    pub label: String,
+    pub since: i64,
+    pub until: i64,
     pub id: String,
     pub business_day: String,
     pub status: String,
@@ -318,10 +325,11 @@ pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
         "archive_version" => db.archive_version(p.str_of("id").to_string()).await,
         "archive_rollback" => db.rollback_archive(p.str_of("id").to_string(), p.str_of("expected").to_string()).await,
         "report_detail" => db.report_detail(p).await,
+        "report_delete" => db.delete_report(p["id"].as_str().ok_or("缺少报表编号")?.to_owned()).await,
         "report" => {
             require_purpose(&ctx.config.get(), "report")?;
             let m = layer::model(ctx).await?;
-            reports::report(ctx, m.as_ref(), "手动报表", Mode::Manual).await
+            reports::report(ctx, m.as_ref(), ReportJob::manual(&p, time::now())?, Mode::Manual).await
         }
         "archive" => {
             if ctx.exec.ai_busy() || ctx.archive.archive_busy.load(std::sync::atomic::Ordering::SeqCst) {
@@ -335,8 +343,8 @@ pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
     }
 }
 
-/// Retention once at startup and then hourly; queued archives and morning
-/// jobs run as soon as the model is available.
+/// Retention once at startup and then hourly; queued archives and scheduled
+/// reports run as soon as the model is available.
 pub fn spawn(ctx: &Arc<Ctx>) {
     let ctx = ctx.clone();
     tokio::spawn(async move {
@@ -346,12 +354,12 @@ pub fn spawn(ctx: &Arc<Ctx>) {
             let at = time::now();
             if pruned.is_none_or(|p| at - p >= time::HOUR) {
                 pruned = Some(at);
-                let days = ctx.config.get().message_retention_days;
-                let _ = ctx.db.prune_archive(days, at).await;
+                let config = ctx.config.get();
+                let _ = ctx.db.prune_archive(config.message_retention_days, config.result_retention_days, at).await;
             }
             if let Ok(m) = layer::model(&ctx).await {
                 let _ = run::archive_tick(&ctx, m.as_ref()).await;
-                let _ = reports::morning_tick(&ctx, m.as_ref()).await;
+                let _ = reports::scheduled_tick(&ctx, m.as_ref()).await;
             }
             let _ = tokio::time::timeout(Duration::from_millis(time::HOUR as u64), changes.changed()).await;
         }

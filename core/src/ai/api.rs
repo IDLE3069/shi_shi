@@ -1,4 +1,4 @@
-//! OpenAI-compatible HTTP driver: the shared SS tool loop over Chat Completions. The caller resolves the key ([`key`])
+//! OpenAI-compatible HTTP driver for Chat Completions and Responses. The caller resolves the key ([`key`])
 //! from the connection's environment variable or the stored credentials and
 //! hands it in with the request; the driver never reads storage.
 
@@ -49,7 +49,8 @@ impl Driver for Api {
             return Err("API 不支持处置会话".into());
         }
         let c = &job.route.connection;
-        let client = Client::new(&c.base_url, Wire::Chat).map_err(|e| e.to_string())?;
+        let wire = if c.responses { Wire::Responses } else { Wire::Chat };
+        let client = Client::new(&c.base_url, wire).map_err(|e| e.to_string())?;
         let secret = job.key.as_ref().ok_or("未配置此连接的 API Key")?.expose_secret();
         provider::tool_loop(job, &job.route.model, context, event, secret, false, |r, e| {
             client.analyze_with_events(r, c.stream, e)

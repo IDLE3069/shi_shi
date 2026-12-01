@@ -290,7 +290,7 @@ document.addEventListener('click', (e) => {
   setModal(
     '<div class="live-heading"><span class="live-mark">' +
       icon('prompts') +
-      '</span><div><h2>AI 正在做什么</h2><p id="ai-live-detail-status" class="helper"></p></div></div><div id="ai-live-output" class="ai-live-output"></div><div class="live-reading-bar"><div class="live-metrics"><div title="从本次请求发起到首次收到 AI 公开思考或正文的耗时；阶段和工具消息不计入。"><span>首字节延迟</span><b id="ai-live-latency">—</b></div><div hidden><span id="ai-live-speed-label">速度</span><b id="ai-live-speed"></b></div></div><button id="ai-live-latest" class="quiet" hidden>回到最新 ↓</button></div><div class="dialog-foot"><button data-action="close">关闭</button></div>',
+      '</span><div><h2>AI 正在做什么</h2><p id="ai-live-detail-status" class="helper"></p></div></div><div id="ai-live-output" class="ai-live-output"></div><div class="live-reading-bar"><div class="live-metrics"><div title="从本次请求发起到首次收到 AI 公开思考或正文的耗时；阶段和工具消息不计入。"><span>首次公开输出耗时</span><b id="ai-live-latency">—</b></div><div hidden><span id="ai-live-speed-label">速度</span><b id="ai-live-speed"></b></div></div><button id="ai-live-latest" class="quiet" hidden>回到最新 ↓</button></div><div class="dialog-foot"><button data-action="close">关闭</button></div>',
   );
   $('#dialog').classList.add('live-dialog');
   updateAiLiveDetail();

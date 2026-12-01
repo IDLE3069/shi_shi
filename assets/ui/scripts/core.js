@@ -209,6 +209,7 @@ const names = {
   inbox: '消息',
   tools: '工具',
   reports: '回顾',
+  archives: '回顾',
   learning: '回顾',
   logs: '系统日志',
   settings: '设置',
@@ -470,9 +471,10 @@ function viewKey(s, p) {
       ]);
     case 'schedules':
       return JSON.stringify(s.schedules);
+    case 'archives':
     case 'reports':
       return JSON.stringify([
-        s.reports_revision,
+        s.reports_revision, s.reports, s.report_sources, s.reports_more,
         s.config.work_start,
         s.config.work_end,
         s.archive_attempt,
@@ -514,6 +516,7 @@ window.refreshState = function (force = false) {
           page: requestPage,
           selected_task: requestSelected,
           log_day: requestLogDay,
+          report_filter: requestPage === 'reports' ? reportFilter : requestPage === 'archives' ? {offset:archiveOffset} : undefined,
           core_revision: !forced && state?._page === requestPage ? state.core_revision : undefined,
         });
         if (

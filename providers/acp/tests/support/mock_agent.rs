@@ -361,7 +361,7 @@ fn wait_for_response(
 }
 
 fn config_options(session: &Session) -> Value {
-    json!([
+    let mut options = json!([
         {
             "id": "model",
             "name": "Model",
@@ -389,7 +389,11 @@ fn config_options(session: &Session) -> Value {
                 {"value": "high", "name": "High"}
             ]
         }
-    ])
+    ]);
+    if session.model == r#"["mock","other-model"]"# {
+        options[1]["options"].as_array_mut().unwrap().retain(|choice| choice["value"] != "low");
+    }
+    options
 }
 
 fn send_session_update(out: &mut std::io::StdoutLock<'_>, session_id: &str, update: Value) {

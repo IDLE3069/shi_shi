@@ -40,7 +40,6 @@ impl ModelRound for Script {
     fn complete(
         &mut self,
         body: &Value,
-        _: &str,
         _: Instant,
         _: &AtomicBool,
         _: Option<u64>,
@@ -92,6 +91,7 @@ fn analyze(script: &mut Script, handler: &mut Pages) -> Result<AnalysisOutput, A
         credential: KEY,
         cancel: &cancel,
         timeout: Duration::from_secs(5),
+        reconnect: None,
         tools: &tools,
         tool_handler: handler,
         input_limit: None,
@@ -184,33 +184,35 @@ fn failures_are_typed_and_carry_usage() {
     assert_eq!(deepseek.cached_tokens, Some(8));
 }
 
-/// Answer one request with `response`, handing its text to the test.
-fn serve(response: String) -> (String, mpsc::Receiver<String>) {
+/// Answer requests in order, handing each request to the test.
+fn serve<const N: usize>(responses: [String; N]) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = stream.read(&mut buf).unwrap();
-            request.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&request).to_string();
-            if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                let length = head
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if body.len() >= length {
-                    break;
+        for response in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
                 }
             }
+            tx.send(String::from_utf8_lossy(&request).to_string()).unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
         }
-        tx.send(String::from_utf8_lossy(&request).to_string()).unwrap();
-        stream.write_all(response.as_bytes()).unwrap();
     });
     (url, rx)
 }
@@ -234,6 +236,7 @@ fn run_client(client: &Client) -> Result<AnalysisOutput, ApiError> {
         credential: KEY,
         cancel: &cancel,
         timeout: Duration::from_secs(5),
+        reconnect: None,
         tools: &[],
         tool_handler: &mut Pages { served: 0, pages: 0, limit: None },
         input_limit: None,
@@ -243,20 +246,158 @@ fn run_client(client: &Client) -> Result<AnalysisOutput, ApiError> {
 }
 
 #[test]
-fn bad_request_keeps_the_dotted_reasoning_parameter() {
-    let body = json!({"error":{"code":"invalid_value","param":"reasoning.effort"}}).to_string();
-    let (url, _seen) = serve(format!(
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    ));
-    let error = run_client(&Client::new(&url, Wire::Chat).unwrap()).unwrap_err();
-    assert_eq!((error.status, error.parameter), (Some(400), Some("reasoning.effort")));
+fn bad_request_keeps_the_rejected_parameter_and_responses_never_switches_protocol() {
+    for (wire, param) in
+        [(Wire::Chat, "reasoning.effort"), (Wire::Responses, "text.format"), (Wire::Responses, "response_format")]
+    {
+        let body = json!({"error":{"code":"unsupported_parameter","param":param}}).to_string();
+        let (url, _seen) = serve([format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len() + if param == "text.format" { 20 } else { 0 }
+        )]);
+        let error = run_client(&Client::new(&url, wire).unwrap()).unwrap_err();
+        assert_eq!((error.status, error.parameter), (Some(400), Some(param)));
+    }
+}
+
+#[test]
+fn an_unfinished_stream_and_an_explicit_output_limit_have_different_errors() {
+    let reasoning =
+        json!({"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"opaque"}});
+    let incomplete = json!({"type":"response.incomplete","response":{"status":"incomplete","output":[],
+        "incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":17}}});
+    for (events, kind, tokens) in [
+        (vec![reasoning, json!("[DONE]")], ApiErrorKind::IncompleteStream, None),
+        (vec![incomplete], ApiErrorKind::Truncated, Some(17)),
+        (vec![json!({"type":"response.completed","response":{}})], ApiErrorKind::MalformedResponse, None),
+    ] {
+        let (url, seen) = serve([sse(&events)]);
+        let error = run_client(&Client::new(&url, Wire::Responses).unwrap()).unwrap_err();
+        assert_eq!((error.kind, error.usage.unwrap().completion_tokens), (kind, tokens));
+        assert_eq!(seen.try_iter().count(), 1);
+    }
+}
+
+#[test]
+fn a_terminal_response_survives_a_cut_http_body() {
+    let events = [
+        json!({"type":"response.output_text.delta","delta":"{\"ok\":true}"}),
+        json!({"type":"response.completed","response":{"usage":{"total_tokens":9}}}),
+    ];
+    let response = sse(&events).replace("Content-Length: ", "Content-Length: 9");
+    let (url, seen) = serve([response]);
+    let wire = Wire::Codex { instructions: "CODEX".into(), headers: vec![] };
+    let out = run_client(&Client::new(&url, wire).unwrap()).unwrap();
+    assert_eq!((out.value, out.usage.total_tokens), (json!({"ok":true}), Some(9)));
+    assert_eq!(seen.try_iter().count(), 1);
+}
+
+#[test]
+fn codex_reconnects_with_the_last_completed_tool_result() {
+    let tool = |id: &str| {
+        json!({"type":"response.output_item.done","item":{"type":"function_call",
+        "call_id":id,"name":"read_context","arguments":r#"{"ref":"task-7"}"#}})
+    };
+    let done = json!({"type":"response.completed","response":{"usage":{"total_tokens":9}}});
+    let unfinished = sse(&[tool("unfinished"), json!({"type":"response.output_text.delta","delta":"discard-me"})]);
+    let (url, seen) = serve([
+        sse(&[tool("first"), done.clone()]),
+        unfinished.replace("Content-Length: ", "Content-Length: 9"),
+        String::new(),
+        sse(&[json!({"type":"response.output_text.delta","delta":r#"{"ok":true}"#}), done]),
+    ]);
+    let wire = Wire::Codex { instructions: "CODEX".into(), headers: vec![] };
+    let mut pages = Pages { served: 0, pages: 9, limit: None };
+    let mut phases = vec![];
+    let delays = std::cell::RefCell::new(Vec::new());
+    let request = AnalyzeRequest {
+        model: "m",
+        reasoning_effort: Some("max"),
+        prompt: "SYSTEM",
+        schema: &schema(),
+        credential: KEY,
+        cancel: &AtomicBool::new(false),
+        timeout: Duration::from_secs(120),
+        reconnect: Some(&|delay| delays.borrow_mut().push(delay)),
+        tools: &tools(),
+        tool_handler: &mut pages,
+        input_limit: None,
+        continuation_limit: None,
+    };
+    let out = Client::new(&url, wire)
+        .unwrap()
+        .analyze_with_events(request, true, &mut |e| {
+            if let ApiEvent::Phase(phase) = e {
+                phases.push(phase);
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        (out.value, out.usage.total_tokens, out.usage.responses, pages.served),
+        (json!({"ok":true}), None, 4, 1)
+    );
+    assert_eq!(delays.into_inner(), [5, 20].map(Duration::from_secs));
+    assert_eq!(phases.iter().filter(|p| **p == "等待网络恢复").count(), 2);
+    let bodies: Vec<_> = seen.try_iter().map(|r| r.split_once("\r\n\r\n").unwrap().1.to_owned()).collect();
+    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies[1], bodies[2]);
+    assert_eq!(bodies[2], bodies[3]);
+    let input: Value = serde_json::from_str(&bodies[2]).unwrap();
+    assert_eq!(
+        input["input"].as_array().unwrap().last().unwrap(),
+        &json!({"type":"function_call_output","call_id":"first","output":"page 1 of \"task-7\""})
+    );
+    assert!(!bodies[2].contains("unfinished") && !bodies[2].contains("discard-me"));
+}
+
+#[test]
+fn reconnect_obeys_cancellation_the_deadline_and_the_attempt_limit() {
+    for (kind, cancel_on_wait, timeout, expected, attempts) in [
+        (ApiErrorKind::IncompleteStream, false, 120, ApiErrorKind::IncompleteStream, 4),
+        (ApiErrorKind::Disconnected, true, 120, ApiErrorKind::Cancelled, 1),
+        (ApiErrorKind::Disconnected, false, 1, ApiErrorKind::Timeout, 1),
+        (ApiErrorKind::HttpStatus, false, 120, ApiErrorKind::HttpStatus, 1),
+        (ApiErrorKind::Truncated, false, 120, ApiErrorKind::Truncated, 1),
+        (ApiErrorKind::MalformedResponse, false, 120, ApiErrorKind::MalformedResponse, 1),
+        (ApiErrorKind::Transport, false, 120, ApiErrorKind::Transport, 1),
+    ] {
+        let cancel = AtomicBool::new(false);
+        let delays = std::cell::RefCell::new(Vec::new());
+        let wait = |delay| {
+            delays.borrow_mut().push(delay);
+            if cancel_on_wait {
+                cancel.store(true, Ordering::Relaxed);
+            } else if timeout == 1 {
+                std::thread::sleep(delay);
+            }
+        };
+        let request = AnalyzeRequest {
+            model: "m",
+            reasoning_effort: None,
+            prompt: "SYSTEM",
+            schema: &schema(),
+            credential: KEY,
+            cancel: &cancel,
+            timeout: Duration::from_secs(timeout),
+            reconnect: Some(&wait),
+            tools: &[],
+            tool_handler: &mut Pages { served: 0, pages: 0, limit: None },
+            input_limit: None,
+            continuation_limit: None,
+        };
+        let mut model = Script(vec![Err(kind); attempts], vec![]);
+        let error = analyze_with_model(request, &mut model, &mut |_| {}).unwrap_err();
+        assert_eq!((error.kind, model.1.len()), (expected, attempts));
+        if attempts == 4 {
+            assert_eq!(delays.into_inner(), [5, 20, 60].map(Duration::from_secs));
+        }
+    }
 }
 
 #[test]
 fn chat_completions_stream_over_http() {
     let chunk = json!({"choices":[{"delta":{"content":"{\"ok\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}});
-    let (url, seen) = serve(sse(&[chunk, json!("[DONE]")]));
+    let (url, seen) = serve([sse(&[chunk, json!("[DONE]")])]);
     let client = Client::new(&url, Wire::Chat).unwrap();
     let out = run_client(&client);
     let request = seen.recv().unwrap();
@@ -269,12 +410,114 @@ fn chat_completions_stream_over_http() {
 }
 
 #[test]
+fn api_key_responses_replays_reasoning_and_read_context_in_both_stream_modes() {
+    let schema = schema();
+    let tools = tools();
+    let cancel = AtomicBool::new(false);
+    let output = json!([
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"synthetic-opaque-state"},
+        {"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_context","arguments":r#"{"ref":"task-7"}"#}
+    ]);
+    let usage =
+        json!({"input_tokens":8,"output_tokens":2,"total_tokens":10,"input_tokens_details":{"cached_tokens":3}});
+    let first = json!({"status":"completed","output":output,"usage":usage});
+    let last = json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[
+        {"type":"output_text","text":r#"{"ok":true}"#}]}],"usage":usage});
+    let json_response = |value: &Value| {
+        let body = value.to_string();
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    };
+    for stream in [false, true] {
+        let result = |response: &Value, delta: Value| {
+            if stream {
+                sse(&[delta, json!({"type":"response.completed","response":response})])
+            } else {
+                json_response(response)
+            }
+        };
+        let (url, seen) = serve([
+            json_response(&json!({"data":[{"id":"m"}]})),
+            result(&first, json!({"type":"response.output_item.done","item":output[1]})),
+            result(&last, json!({"type":"response.output_text.delta","delta":r#"{"ok":true}"#})),
+        ]);
+        let client = Client::new(&url, Wire::Responses).unwrap();
+        assert_eq!(client.discover_models(KEY, Duration::from_secs(5)).unwrap()[0].id, "m");
+        let mut pages = Pages { served: 0, pages: 1, limit: None };
+        let mut run = |limit| {
+            client.analyze_with_events(
+                AnalyzeRequest {
+                    model: "m",
+                    reasoning_effort: Some("xhigh"),
+                    prompt: "SYSTEM",
+                    schema: &schema,
+                    credential: KEY,
+                    cancel: &cancel,
+                    timeout: Duration::from_secs(5),
+                    reconnect: None,
+                    tools: &tools,
+                    tool_handler: &mut pages,
+                    input_limit: Some(limit),
+                    continuation_limit: None,
+                },
+                stream,
+                &mut |_| {},
+            )
+        };
+        let initial = initial_request_body("m", Some("xhigh"), "SYSTEM", &schema, &tools);
+        let limit = json_words(&responses_body(&initial, stream, None));
+        assert_eq!(run(limit - 1).unwrap_err().kind, ApiErrorKind::InputLimit);
+        let result = run(limit).unwrap();
+        assert_eq!(
+            (pages.served, result.value, result.usage.total_tokens, result.usage.cached_tokens),
+            (1, json!({"ok":true}), Some(20), Some(6))
+        );
+        let mut requests = seen.try_iter();
+        assert!(requests.next().unwrap().starts_with("GET /v1/models HTTP/"));
+        let bodies: Vec<Value> = requests
+            .map(|request| {
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                assert!(
+                    head.starts_with("POST /v1/responses HTTP/")
+                        && head.contains(&format!("authorization: Bearer {KEY}"))
+                );
+                assert!(
+                    !head.contains("chatgpt-account-id") && !head.contains("session-id") && !head.contains("thread-id")
+                );
+                serde_json::from_str(body).unwrap()
+            })
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        let body = &bodies[0];
+        assert_eq!(json_words(body), limit);
+        assert_eq!(body["stream"], stream);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["reasoning"], json!({"effort":"xhigh"}));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["text"]["format"]["schema"], schema);
+        assert_eq!(body["tools"][0]["name"], "read_context");
+        assert!(
+            body.get("messages").is_none()
+                && body.get("instructions").is_none()
+                && body.get("prompt_cache_key").is_none()
+        );
+        assert_eq!(
+            &bodies[1]["input"].as_array().unwrap()[2..],
+            &[
+                output[0].clone(),
+                output[1].clone(),
+                json!({"type":"function_call_output","call_id":"call_1","output":r#"page 1 of "task-7""#}),
+            ]
+        );
+    }
+}
+
+#[test]
 fn a_chatgpt_sign_in_speaks_responses_with_its_headers_and_instructions() {
     let events = [
         json!({"type":"response.output_text.delta","delta":"{\"ok\":true}"}),
         json!({"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}}}),
     ];
-    let (url, seen) = serve(sse(&events));
+    let (url, seen) = serve([sse(&events)]);
     let wire = Wire::Codex {
         instructions: "CODEX".into(),
         headers: vec![("chatgpt-account-id".into(), "acct".into()), ("version".into(), "0.159.0".into())],
@@ -309,7 +552,7 @@ fn chat_bodies_become_responses_items_and_models_parse() {
         json!({"role":"tool","tool_call_id":"c1","content":"r"}),
         json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}),
     ]);
-    let out = responses_body(&body, "I", "k");
+    let out = responses_body(&body, true, Some(("I", "k")));
     let input = out["input"].as_array().unwrap();
     assert_eq!(input[2], json!({"type":"function_call","call_id":"c1","name":"read_context","arguments":"{}"}));
     assert_eq!(input[3], json!({"type":"function_call_output","call_id":"c1","output":"r"}));
@@ -342,6 +585,7 @@ fn base_urls_are_https_and_plain() {
         "https://a.example/v1?x=1",
         "https://u:p@a.example",
         "https://a.example/v1/models",
+        "https://a.example/v1/responses",
         "x",
     ] {
         assert!(Endpoint::parse(bad).is_err(), "{bad}");

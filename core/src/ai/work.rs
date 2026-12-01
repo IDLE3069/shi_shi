@@ -194,7 +194,6 @@ pub struct DayRecord {
     pub first_overtime: Option<i64>,
     /// Set at the end boundary; an end claim implies an eligible value.
     pub end_eligibility: Option<Eligibility>,
-    pub morning_claim: Option<Claim>,
     pub end_claim: Option<Claim>,
 }
 
@@ -354,17 +353,7 @@ impl Runtime {
                         actions.push(Action::EndArchive { day: b.day, claim: claim(&mut record.end_claim, "end") });
                     }
                 } else {
-                    let snapshot = self.observe(b.at, schedule, calendar)?;
-                    let record = self.record(b.day);
-                    if snapshot.status.ai_allowed()
-                        && snapshot.calendar_day.is_workday()
-                        && record.morning_claim.is_none()
-                    {
-                        actions.push(Action::MorningReport {
-                            day: b.day,
-                            claim: claim(&mut record.morning_claim, "morning"),
-                        });
-                    }
+                    self.observe(b.at, schedule, calendar)?;
                 }
             }
         }
@@ -378,7 +367,6 @@ impl Runtime {
 /// What a tick asks the archive domain to queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    MorningReport { day: NaiveDate, claim: Claim },
     EndArchive { day: NaiveDate, claim: Claim },
 }
 
@@ -433,8 +421,8 @@ pub(crate) fn window(previous: Option<i64>, at: i64) -> WorkResult<(NaiveDate, N
 pub(crate) const NO_CLAIM: &str = "归档排队缺少匹配的持久化下班 claim；已停止自动执行，等待手动归档";
 pub(crate) const CLAIM_EXPIRED: &str = "下班归档授权已失效；已停止自动执行，等待手动归档";
 
-const SAVE_FAILED: &str = "上下班边界保存失败超过120秒，已跳过本次边界，请手动生成早报或归档";
-const TICK_FAILED: &str = "上下班边界检查连续失败超过 120 秒，期间若跨越上班或下班时间，早报或下班归档可能未生成；请检查后手动生成早报或手动归档";
+const SAVE_FAILED: &str = "上下班边界保存失败超过120秒，已跳过本次边界，请手动归档";
+const TICK_FAILED: &str = "上下班边界检查连续失败超过120秒，期间若跨越下班时间，归档可能未执行，请检查后手动归档";
 
 /// The boundary loop and the calendar refresh. The boundary loop wakes at
 /// the next start or end boundary and at least once a minute (the gap

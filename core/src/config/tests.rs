@@ -55,3 +55,10 @@ fn model_routes_follow_purpose_and_unconfigured_profile() {
     c.model_profiles.as_mut().unwrap().review = None;
     assert_eq!(c.model_choice("report").connection_id, UNCONFIGURED_CONNECTION);
 }
+
+#[test]
+fn configured_models_keep_their_own_default_reasoning_effort() {
+    let c = parse(r#"{"reasoning_effort":"high","model_profiles":{"analysis":{"connection_id":"dsh","model":"m","reasoning_effort":""}}}"#).unwrap();
+    assert!(c.model_choice("schedule").reasoning_effort.is_empty());
+    assert_eq!(Config { model_profiles: None, ..c }.model_choice("schedule").reasoning_effort, "high");
+}

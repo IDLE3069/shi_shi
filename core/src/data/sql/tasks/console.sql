@@ -23,7 +23,7 @@
 )
 SELECT n.total, p.id, p.number, p.title, p.status, p.focus, p.due, p.deferred_until, p.updated, p.archived,
     p.merged_into, (SELECT json_group_array(json_object('kind', kind, 'value', value))
-        FROM (SELECT kind, value FROM task_tags WHERE task_id = p.id ORDER BY kind, value)) AS tags
+        FROM (SELECT kind, value FROM task_tags WHERE task_id = p.id ORDER BY position, kind, value)) AS tags
 FROM (SELECT count(*) AS total FROM picked) n
 LEFT JOIN (SELECT * FROM placed ORDER BY position LIMIT ?8 OFFSET ?9) p ON 1
 ORDER BY p.position

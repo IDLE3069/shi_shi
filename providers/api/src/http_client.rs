@@ -2,6 +2,7 @@
 //! whole call; the cancel flag is polled while waiting. Plain `http://` is
 //! accepted only for loopback in test builds.
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -11,8 +12,12 @@ use std::time::{Duration, Instant};
 pub enum HttpError {
     #[error("HTTP transport error: invalid URL")]
     InvalidUrl,
-    #[error("HTTP transport error: network error")]
+    #[error("HTTP连接失败")]
     Network,
+    #[error("网络连接已断开（{0}）")]
+    Disconnected(ErrorKind),
+    #[error("读取HTTP响应体时连接已断开")]
+    Body,
     #[error("HTTP transport error: timeout")]
     Timeout,
     #[error("HTTP transport error: TLS validation failed")]
@@ -30,17 +35,33 @@ pub enum HttpError {
 impl From<reqwest::Error> for HttpError {
     fn from(error: reqwest::Error) -> Self {
         let mut source = std::error::Error::source(&error);
+        let mut io = None;
         while let Some(cause) = source {
             if cause.is::<native_tls::Error>() {
                 return Self::Tls;
             }
+            if let Some(e) = cause.downcast_ref::<std::io::Error>() {
+                io = Some(e.kind());
+            }
             source = cause.source();
         }
-        match () {
+        match io {
+            Some(
+                kind @ (ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NotConnected
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::TimedOut),
+            ) => Self::Disconnected(kind),
             _ if error.is_timeout() => Self::Timeout,
             _ if error.is_builder() => Self::InvalidUrl,
-            _ if error.is_body() || error.is_decode() => Self::Protocol,
-            _ => Self::Network,
+            _ if error.is_connect() || error.is_request() && io.is_none() => Self::Network,
+            None if error.is_body() || error.is_decode() => Self::Body,
+            _ => Self::Protocol,
         }
     }
 }
@@ -147,11 +168,11 @@ async fn guarded<T>(
     }
 }
 
-/// Send `request`. With `chunk`, a 2xx body goes to it (`false` aborts)
+/// Send `request`. With `chunk`, a 2xx body goes to it (`Ok(false)` ends the read)
 /// instead of being kept; other bodies are always kept for the caller.
 pub fn send(
     request: &HttpRequest<'_>,
-    mut chunk: Option<&mut dyn FnMut(&[u8]) -> bool>,
+    mut chunk: Option<&mut dyn FnMut(&[u8]) -> Result<bool, HttpError>>,
 ) -> Result<HttpResponse, HttpError> {
     let deadline = Instant::now() + request.timeout;
     let url = reqwest::Url::parse(request.url).ok().filter(allowed).ok_or(HttpError::InvalidUrl)?;
@@ -170,16 +191,22 @@ pub fn send(
         }
         let mut response = guarded(pending.send(), deadline, request.cancel).await?;
         let status = response.status().as_u16();
-        let keep = chunk.is_none() || !(200..300).contains(&status);
+        let success = (200..300).contains(&status);
         let mut body = Vec::new();
-        while let Some(bytes) = guarded(response.chunk(), deadline, request.cancel).await? {
-            if keep {
+        loop {
+            let bytes = match guarded(response.chunk(), deadline, request.cancel).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(HttpError::Disconnected(_) | HttpError::Body) if !success => break,
+                Err(e) => return Err(e),
+            };
+            if chunk.is_none() || !success {
                 if body.len() + bytes.len() > request.max_bytes {
                     return Err(HttpError::ResponseTooLarge);
                 }
                 body.extend_from_slice(&bytes);
-            } else if !chunk.as_mut().unwrap()(&bytes) {
-                return Err(HttpError::Protocol);
+            } else if !chunk.as_mut().unwrap()(&bytes)? {
+                break;
             }
         }
         Ok(HttpResponse { status, body })
@@ -191,25 +218,20 @@ pub fn send(
 pub fn download(request: &HttpRequest<'_>, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<u16, HttpError> {
     use std::io::Write;
     let mut file = std::fs::File::create(dest).map_err(|_| HttpError::Io)?;
-    let (mut written, mut error) = (0u64, None);
+    let mut written = 0u64;
     let result = send(
         request,
         Some(&mut |bytes| {
             if written + bytes.len() as u64 > request.max_bytes as u64 {
-                error = Some(HttpError::ResponseTooLarge);
-            } else if file.write_all(bytes).is_err() {
-                error = Some(HttpError::Io);
-            } else {
-                written += bytes.len() as u64;
-                progress(written);
+                return Err(HttpError::ResponseTooLarge);
             }
-            error.is_none()
+            file.write_all(bytes).map_err(|_| HttpError::Io)?;
+            written += bytes.len() as u64;
+            progress(written);
+            Ok(true)
         }),
-    );
-    let result = match (result, error) {
-        (_, Some(e)) | (Err(e), None) => Err(e),
-        (Ok(r), None) => file.sync_all().map(|_| r.status).map_err(|_| HttpError::Io),
-    };
+    )
+    .and_then(|r| file.sync_all().map(|_| r.status).map_err(|_| HttpError::Io));
     if !matches!(result, Ok(s) if (200..300).contains(&s)) {
         let _ = std::fs::remove_file(dest);
     }

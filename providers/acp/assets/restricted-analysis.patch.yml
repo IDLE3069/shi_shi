@@ -8,7 +8,7 @@
 #
 # The app verifies the composed `--dump-config` output against an allowlist and
 # fails closed if this overlay is not in effect or an unknown active entry
-# appears. Keep this file synchronized with `src/restricted.rs`.
+# appears.
 
 - id: plugin-manager
   disabled: true
@@ -76,13 +76,15 @@
   disabled: true
 - id: subagent
   disabled: true
+- id: agent-team
+  disabled: true
+- id: tool-agent-team
+  disabled: true
 - id: subagent-spawn-in-process
   disabled: true
 - id: subagent-fork-in-process
   disabled: true
 - id: tool-subagent-control
-  disabled: true
-- id: tool-subagent-list-agents
   disabled: true
 - id: tool-subagent
   disabled: true

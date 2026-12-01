@@ -313,7 +313,7 @@ mod work_calendar {
         let (_, a) = r.tick(None, at("2026-11-05 07:59:30"), s, &c).unwrap();
         assert!(a.is_empty());
         let (_, a) = r.tick(Some(at("2026-11-05 07:59:30")), at("2026-11-05 08:00:30"), s, &c).unwrap();
-        assert!(matches!(&a[..], [Action::MorningReport { claim, .. }] if claim.id == "morning-2026-11-05"));
+        assert!(a.is_empty(), "work start does not generate a report");
         let (_, a) = r.tick(Some(at("2026-11-05 07:59:30")), at("2026-11-05 08:00:40"), s, &c).unwrap();
         assert!(a.is_empty(), "a boundary below the clock floor is not claimed again");
         let (_, a) = r.tick(Some(at("2026-11-05 19:59:30")), at("2026-11-05 20:00:30"), s, &c).unwrap();
@@ -353,7 +353,7 @@ mod work_calendar {
             let (config, p, n) = (config.clone(), at(previous), at(now));
             db.test_write_blocking(move |tx| data::ai::boundary_tick(tx, &config, Some(p), n)).unwrap()
         };
-        assert_eq!(tick("2026-11-05 07:59:30", "2026-11-05 08:00:30"), 1);
+        assert_eq!(tick("2026-11-05 07:59:30", "2026-11-05 08:00:30"), 0);
         assert_eq!(tick("2026-11-05 07:59:30", "2026-11-05 08:00:40"), 0);
         let pending = |previous: &str, now: &str| {
             let (config, p, n) = (config.clone(), at(previous), at(now));
@@ -368,11 +368,11 @@ mod work_calendar {
                 let a: i64 =
                     c.query_row("SELECT count(*) FROM archive_attempts WHERE id = 'end-2026-11-05'", [], |r| r.get(0))?;
                 let m: i64 =
-                    c.query_row("SELECT count(*) FROM morning_jobs WHERE id = 'morning-2026-11-05'", [], |r| r.get(0))?;
+                    c.query_row("SELECT count(*) FROM report_jobs WHERE id = 'morning-2026-11-05'", [], |r| r.get(0))?;
                 Ok((a, m))
             })
             .unwrap();
-        assert_eq!(jobs, (1, 1));
+        assert_eq!(jobs, (1, 0));
     }
 
     #[test]
@@ -811,12 +811,19 @@ mod invoke_pipeline {
             json!({"summary": format!("已汇总第{i}批"), "completed": [], "attention": [], "next_steps": []}), json!({})
         )).collect());
         ctx.ai.set_driver(Some(fake.clone()));
-        let r = reports::report(&ctx, layer.as_ref(), "早报", ReportMode::Manual).await.unwrap();
-        assert!(layer.measure(reports::request(&r, ReportMode::Manual)).unwrap().total > 200_000);
+        let r = reports::report(
+            &ctx,
+            layer.as_ref(),
+            crate::archive::ReportJob::manual(&json!({}), crate::time::now()).unwrap(),
+            ReportMode::Manual,
+        )
+        .await
+        .unwrap();
+
         let n = fake.calls();
         assert!(n >= 3);
         assert_eq!(r["ai_summary"]["summary"], format!("已汇总第{n}批"));
-        assert_eq!(r["delta"].as_array().unwrap().len(), 12);
+        assert_eq!(r["delta_count"], 12);
         let logs = logs(&ctx).await;
         let starts: Vec<_> = logs.iter().filter(|r| r["kind"] == "ai_start").map(|r| &r["detail"]).collect();
         assert_eq!(starts.len(), n);
@@ -838,7 +845,7 @@ mod invoke_pipeline {
 
     #[tokio::test]
     async fn oversized_report_tasks_and_changes_are_sent_alone_and_the_next_batch_continues() {
-        use crate::archive::{layer, reports, Mode as ReportMode, REPORT_CURSOR};
+        use crate::archive::{layer, reports, Mode as ReportMode, ARCHIVE_CURSOR};
         let ctx = ctx(80_000).await;
         let replies = (1..=4).map(|i| {
             let value = json!({"summary": format!("第{i}批"), "completed": [], "attention": [], "next_steps": []});
@@ -869,10 +876,17 @@ mod invoke_pipeline {
             .await
             .unwrap();
         let layer = layer::model(&ctx).await.unwrap();
-        let r = reports::report(&ctx, layer.as_ref(), "手动报表", ReportMode::Manual).await.unwrap();
+        let r = reports::report(
+            &ctx,
+            layer.as_ref(),
+            crate::archive::ReportJob::manual(&json!({}), crate::time::now()).unwrap(),
+            ReportMode::Manual,
+        )
+        .await
+        .unwrap();
         assert_eq!(r["summary_status"], "done");
         assert_eq!(r["ai_summary"]["summary"], "第4批");
-        assert_eq!(ctx.db.test_read(|c| data::kv::get_i64(c, REPORT_CURSOR)).await.unwrap(), r["audit_until"]);
+        assert_eq!(ctx.db.test_read(|c| data::kv::get_i64(c, ARCHIVE_CURSOR)).await.unwrap(), 0);
         assert_eq!(calls(&ctx).await, 4);
         let seen: Vec<_> = requests.try_iter().collect();
         let oversized: Vec<_> =

@@ -224,8 +224,7 @@ fn load_runtime(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Result<Run
     };
     let mut days = BTreeMap::new();
     let mut stmt = conn.prepare_cached(
-        "SELECT date, first_worked_at, first_overtime_at, end_eligibility, morning_claim, morning_claimed_at,
-                end_claim, end_claimed_at FROM work_days WHERE date BETWEEN ?1 AND ?2",
+        "SELECT date, first_worked_at, first_overtime_at, end_eligibility, end_claim, end_claimed_at FROM work_days WHERE date BETWEEN ?1 AND ?2",
     )?;
     let rows = stmt.query_map(params![from.to_string(), to.to_string()], |r| {
         let claim = |id: Option<String>, at: Option<i64>| id.map(|id| Claim { id, at: at.unwrap_or(0) });
@@ -235,8 +234,7 @@ fn load_runtime(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Result<Run
                 first_worked: r.get(1)?,
                 first_overtime: r.get(2)?,
                 end_eligibility: r.get::<_, Option<String>>(3)?.as_deref().and_then(Eligibility::parse),
-                morning_claim: claim(r.get(4)?, r.get(5)?),
-                end_claim: claim(r.get(6)?, r.get(7)?),
+                end_claim: claim(r.get(4)?, r.get(5)?),
             },
         ))
     })?;
@@ -267,12 +265,10 @@ fn save_runtime(conn: &Connection, runtime: &Runtime) -> Result<()> {
         ],
     )?;
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO work_days(date, first_worked_at, first_overtime_at, end_eligibility, morning_claim,
-                               morning_claimed_at, end_claim, end_claimed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO work_days(date, first_worked_at, first_overtime_at, end_eligibility, end_claim, end_claimed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(date) DO UPDATE SET first_worked_at = excluded.first_worked_at,
              first_overtime_at = excluded.first_overtime_at, end_eligibility = excluded.end_eligibility,
-             morning_claim = excluded.morning_claim, morning_claimed_at = excluded.morning_claimed_at,
              end_claim = excluded.end_claim, end_claimed_at = excluded.end_claimed_at",
     )?;
     for (date, r) in &runtime.days {
@@ -281,8 +277,6 @@ fn save_runtime(conn: &Connection, runtime: &Runtime) -> Result<()> {
             r.first_worked,
             r.first_overtime,
             r.end_eligibility.map(Eligibility::as_str),
-            r.morning_claim.as_ref().map(|c| &c.id),
-            r.morning_claim.as_ref().map(|c| c.at),
             r.end_claim.as_ref().map(|c| &c.id),
             r.end_claim.as_ref().map(|c| c.at),
         ])?;
@@ -325,6 +319,9 @@ pub(crate) fn ai_gate(
     attempt: Option<&str>,
     at: i64,
 ) -> Result<bool> {
+    if mode == Mode::Automatic && kind == "report" {
+        return Ok(conn.prepare_cached("SELECT 1 FROM report_jobs WHERE status='running' LIMIT 1")?.exists([])?);
+    }
     let Some(snapshot) = work_snapshot(conn, config, at)? else {
         return Ok(false);
     };
@@ -418,10 +415,6 @@ pub(crate) fn boundary_tick(conn: &Connection, config: &Config, previous: Option
             Action::EndArchive { day, claim } => {
                 queued += usize::from(super::archive::queue_end_archive(conn, &claim.id, &day.to_string(), at)?);
             }
-            Action::MorningReport { day, claim } => {
-                super::archive::queue_morning(conn, &claim.id, &day.to_string(), at)?;
-                queued += 1;
-            }
         }
     }
     save_runtime(conn, &runtime)?;
@@ -440,8 +433,6 @@ fn prune_work_days(conn: &Connection, at: i64) -> Result<()> {
         "DELETE FROM work_days WHERE date < ?1
            AND (end_claim IS NULL OR end_claim NOT IN
                 (SELECT id FROM archive_attempts WHERE status IN ('queued', 'running')))
-           AND (morning_claim IS NULL OR morning_claim NOT IN
-                (SELECT id FROM morning_jobs WHERE status IN ('queued', 'running')))
            AND date IS NOT (SELECT overtime_day FROM work_runtime WHERE id = 1)",
         [(today - Duration::days(work::KEEP_DAYS)).to_string()],
     )?;

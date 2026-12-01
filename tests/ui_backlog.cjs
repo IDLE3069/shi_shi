@@ -86,6 +86,59 @@ test('switching clients refreshes projects and preserves the instruction draft',
   assert.doesNotMatch(vm.runInContext('handlingMenuItems("model", null, "")', c), /推理强度/);
 });
 
+test('API protocol defaults to Chat Completions and a saved Responses connection reopens selected', () => {
+  const host = {};
+  const fields = new Map('name driver path base protocol key-env stream key key-clear model-id'.split(' ')
+    .map(k => ['[data-ai-' + k + ']', { value: '', focus() {} }]));
+  const form = { querySelector: key => fields.get(key), remove() {} };
+  const c = vm.createContext({ document: { addEventListener() {} }, esc: String, structuredClone,
+    $: key => key === '#new-connection-editor' ? host : key === '#connection-form' ? form : fields.get(key) });
+  load(c, 'model-routes', 'ai-connections');
+  vm.runInContext('connectionTypeChanged = () => {}; renderConnectionModels = () => {}', c);
+  const driver = fields.get('[data-ai-driver]'), protocol = fields.get('[data-ai-protocol]');
+  driver.value = 'api';
+  protocol.value = 'chat';
+  vm.runInContext('editConnection({ id: "fixture", driver: "api", models: [] }, true)', c);
+  assert.doesNotMatch(host.innerHTML, /value="responses" selected/);
+  assert.equal(vm.runInContext('connectionDraft().responses', c), false);
+  protocol.value = 'responses';
+  c.saved = vm.runInContext('connectionDraft()', c);
+  assert.equal(c.saved.responses, true);
+  vm.runInContext('closeConnectionEditor(); editConnection(saved, true)', c);
+  assert.match(host.innerHTML, /value="responses" selected/);
+  assert.match(vm.runInContext('connectionCard(saved)', c), />Responses<\/span>/);
+  driver.value = 'dsh';
+  assert.equal(vm.runInContext('connectionDraft().responses', c), false);
+});
+
+test('refreshing models keeps the current selection and leaves newly discovered models unchecked', async () => {
+  const nodes = new Map(), models = [{ model: 'a' }, { model: 'b' }];
+  const c = vm.createContext({ document: { addEventListener() {} }, esc: String,
+    $: key => { if (!nodes.has(key)) nodes.set(key, {}); return nodes.get(key); },
+    connectionEditor: { connection: { name: '合成连接' }, request: 0, models: [] },
+    rpc: async method => { assert.equal(method, 'models'); return { models }; },
+  });
+  load(c, 'ai-connections');
+  c.connectionDraft = () => ({ driver: 'api', base_url: 'https://example.invalid/v1', models: c.connectionEditor.models });
+  c.connectionValue = () => JSON.stringify(c.connectionDraft());
+  await c.discoverConnectionModels();
+  assert.equal(c.connectionEditor.models.length, 0);
+  const rows = () => nodes.get('#connection-models').innerHTML;
+  assert.doesNotMatch(rows(), / checked/);
+  c.connectionEditor.models = [c.connectionEditor.catalog[1], { model: 'manual' }];
+  models[1].displayName = '更新后的名称';
+  models.push({ model: 'new' });
+  await c.discoverConnectionModels();
+  assert.deepEqual(Array.from(c.connectionEditor.models, m => m.model), ['b', 'manual']);
+  assert.equal(c.connectionEditor.models[0].displayName, '更新后的名称');
+  assert.match(rows(), /data-ai-model-toggle="1" checked/);
+  assert.doesNotMatch(rows(), /data-ai-model-toggle="[02]" checked/);
+  assert.equal(nodes.get('#connection-status').textContent.includes('3 个模型'), true);
+  models.length = 0;
+  await c.discoverConnectionModels();
+  assert.deepEqual(Array.from(c.connectionEditor.models, m => m.model), ['b', 'manual']);
+});
+
 test('settings embeds system prompts before storage and omits the handling model route', async () => {
   const c = vm.createContext({
     document: { addEventListener() {} }, page: 'settings', esc: String,
@@ -271,4 +324,97 @@ test('tool library renders a page from the state snapshot and filters without a 
   c.state.config.tools = [];
   vm.runInContext('renderToolRows()', c);
   assert.match(html.get('#tool-list-rows'), /还没有工具/);
+});
+
+test('report filters select manual or one schedule directly and leave archive pagination independent', () => {
+  const listeners = {}, context = vm.createContext({
+    document: {addEventListener(type, handler) { listeners[type] = handler; }},
+    FormData: class { constructor(form) { return Object.entries(form.values); } },
+    state: {report_sources: [{id:'monthly-1',label:'月底汇总'}]},
+    esc: String, refreshState() {},
+  });
+  load(context, 'reports');
+  const submit = source => listeners.submit({target:{id:'report-search',values:{query:'合同',from:'2026-02-01',to:'2026-02-28',source}},preventDefault(){}});
+  vm.runInContext('archiveOffset=30; reportFilter.offset=60',context);
+  submit('monthly-1');
+  assert.match(context.reportSearch(),/value="monthly-1" selected>月底汇总/);
+  assert.equal(vm.runInContext('reportFilter.offset',context),0);
+  assert.equal(vm.runInContext('archiveOffset',context),30);
+  submit('');
+  assert.match(context.reportSearch(),/value="" selected>手动生成/);
+  submit('*');
+  assert.equal(vm.runInContext('reportFilter.source',context),null);
+});
+
+test('report deletion confirms the chosen ID and keeps report and archive navigation independent', async () => {
+  const events = {}, calls = [], html = {}, pages = [];
+  const c = vm.createContext({
+    document: { addEventListener(kind, fn) { events[kind] = fn; } }, window: { addEventListener() {} },
+    $: () => ({ addEventListener() {} }), clearTimeout, esc: String, date: String, reviewTabs: () => '',
+    page: 'reports', state: { reports: [{id:'new',label:'周报',time:2},{id:'old',label:'周报',time:1}], report_sources: [] },
+    setHtml(id, text) { html[id] = text; }, setModal(text) { html.modal = text; }, closeModal() { delete html.modal; },
+    closeBacklog() {}, selectedTask() {}, empty: () => '', toast() {},
+    refreshState() { pages.push(vm.runInContext('[reportFilter.source, reportFilter.offset, archiveOffset].join(",")', c)); },
+    async modalRequest(button, method, params, done) { calls.push([method, params.id]); await done(); },
+  });
+  load(c, 'reports', 'events');
+  vm.runInContext('reportCard = () => ""; archiveOffset=60', c);
+  const click = (dataset) => events.click({target:{closest:() => ({dataset, closest:() => null, getAttribute:() => '删除《周报》（1）'})}});
+  c.renderReports();
+  assert.match(html['#view'], /data-report-remove="new"/);
+  assert.match(html['#view'], /data-report-remove="old"[^<]*>删除<\/button><details/);
+  await click({reportRemove:'old'});
+  assert.match(html.modal, /周报.* data-id="old"/);
+  await click({action:'close'});
+  assert.deepEqual(calls, []);
+  await click({reportRemove:'old'});
+  await click({action:'delete-report',id:'old'});
+  assert.deepEqual(calls, [['report_delete','old']]);
+  c.page = 'archives';
+  c.renderReports();
+  assert.doesNotMatch(html['#view'], /data-report-remove/);
+  c.page = 'reports';
+  c.state.reports = [];
+  vm.runInContext('reportFilter.offset=30; reportFilter.source=""', c);
+  c.renderReports();
+  assert.equal(pages.at(-1), ',0,60');
+  vm.runInContext('reportFilter.source="deleted-schedule"', c);
+  c.renderReports();
+  assert.equal(vm.runInContext('reportFilter.source', c), null);
+});
+
+test('manual and scheduled forms share period choices and only manual reports offer exact dates', () => {
+  const controls = {'#r-window':{value:'rolling'},'#r-count':{value:'2'},'#r-unit':{value:'month'},'#r-dates':{}};
+  const listeners = {}, context = vm.createContext({document:{
+    addEventListener(type,handler){listeners[type]=handler;},
+  },$:selector=>controls[selector],esc:String});
+  load(context,'forms');
+  assert.match(context.periodFields('1:week',true),/id="r-from"/);
+  assert.doesNotMatch(context.periodFields('previous:month',false),/id="r-from"/);
+  assert.equal(context.readPeriod(),'2:month');
+  controls['#r-window'].value='previous';
+  listeners.change({target:{id:'r-window',value:'previous'}});
+  assert.equal(context.readPeriod(),'previous:month');
+  assert.equal(controls['#r-count'].hidden,true);
+  listeners.change({target:{id:'r-window',value:'dates'}});
+  assert.equal(controls['#r-unit'].hidden,true);
+  assert.equal(controls['#r-dates'].hidden,false);
+});
+
+test('monthly schedules put the day between frequency and time and show it only for monthly recurrence', () => {
+  const fields = { '#s-title': { focus() {} }, '#s-month-group': {}, '#s-weekday-group': {} };
+  const context = vm.createContext({
+    document: { addEventListener(type, fn) { if (type === 'change') context.change = fn; } },
+    $: id => fields[id], esc: String, structuredClone, help: () => '', taskTagEditor: () => '',
+    setModal(html) { context.html = html; },
+  });
+  load(context, 'forms');
+  context.scheduleForm({ title: '合成月报', frequency: 'monthly', month_day: 31, time: '09:00', report_period: '1:month' });
+  assert.deepEqual([...context.html.matchAll(/id="(s-frequency|s-month|s-time)"/g)].map(m => m[1]), ['s-frequency', 's-month', 's-time']);
+  assert.match(context.html, /id="s-month"[^>]*min="1" max="31"[^>]*value="31"/);
+  for (const value of ['daily', 'weekly', 'monthly']) {
+    context.change({ target: { id: 's-frequency', value } });
+    assert.equal(fields['#s-month-group'].hidden, value !== 'monthly');
+    assert.equal(fields['#s-weekday-group'].hidden, value !== 'weekly');
+  }
 });

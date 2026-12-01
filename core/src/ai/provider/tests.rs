@@ -30,7 +30,6 @@ impl ModelRound for Script {
     fn complete(
         &mut self,
         body: &Value,
-        _: &str,
         _: Instant,
         _: &AtomicBool,
         _: Option<u64>,
@@ -72,6 +71,7 @@ fn tool_loop_answers_retrieval_from_context_and_sums_usage() {
     let mut pages = Pages(0);
     let mut events = vec![];
     let (value, usage) = tool_loop(&job, "m", Some(&mut pages), &mut |e| events.push(e), "", false, |r, e| {
+        assert!(r.reconnect.is_none());
         analyze_with_model(r, &mut Script(0), e)
     })
     .unwrap();
@@ -83,6 +83,34 @@ fn tool_loop_answers_retrieval_from_context_and_sums_usage() {
     assert!(job.trace.unwrap().get("output.txt").unwrap().contains("\"ok\":true"));
 }
 
+#[tokio::test]
+async fn cancelling_an_archive_wakes_its_http_reconnect_wait() {
+    let route =
+        Route { kind: "archive".into(), connection: AiConnection::default(), model: "m".into(), effort: String::new() };
+    let job = fake::job(route, Config::default(), Prepared::default(), crate::testing::temp_dir("archive-reconnect"));
+    let cancel = job.cancel.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut started = Some(started);
+        for native in [true, false] {
+            let error = tool_loop(&job, "m", None, &mut |_| {}, "", native, |request, _| {
+                assert_eq!(request.reconnect.is_some(), !native);
+                if let Some(wait) = request.reconnect {
+                    started.take().unwrap().send(()).unwrap();
+                    wait(Duration::from_secs(15));
+                    assert!(request.cancel.load(std::sync::atomic::Ordering::Relaxed));
+                }
+                Err(ApiError::simple(ApiErrorKind::Cancelled))
+            })
+            .unwrap_err();
+            assert_eq!(error, super::super::CANCELLED);
+        }
+    });
+    ready.await.unwrap();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), worker).await.unwrap().unwrap();
+}
+
 #[test]
 fn api_errors_keep_reference_text() {
     use shishi_api::ApiError;
@@ -90,6 +118,14 @@ fn api_errors_keep_reference_text() {
     assert!(api_error(&ApiError::simple(ApiErrorKind::InputLimit)).ends_with("：首轮完整请求超过输入额度，未调用模型"));
     let refusal = api_error(&ApiError::simple(ApiErrorKind::Refusal));
     assert!(refusal.starts_with("API 分析失败：") && refusal.ends_with("核对输入范围"), "{refusal}");
+    let stream = api_error(&ApiError::simple(ApiErrorKind::IncompleteStream));
+    assert!(stream.contains("完整结果返回前结束"));
+    assert_eq!(super::super::failure_class(&stream), "temporary_failure");
+    let disconnected = api_error(&ApiError::simple(ApiErrorKind::Disconnected));
+    assert_eq!(super::super::failure_class(&disconnected), "temporary_failure");
+    let limit = api_error(&ApiError::simple(ApiErrorKind::Truncated));
+    assert!(limit.contains("模型已达到输出上限"));
+    assert_eq!(super::super::failure_class(&limit), "resource_limit");
     let mut invalid = ApiError::simple(ApiErrorKind::HttpStatus);
     invalid.status = Some(400);
     for param in ["reasoning.effort", "reasoning_effort"] {

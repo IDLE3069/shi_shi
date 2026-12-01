@@ -168,6 +168,55 @@ async fn archive_commits_summary_cursor_tasks_and_group_together() {
 }
 
 #[tokio::test]
+async fn manual_archive_reads_task_history_over_responses_and_commits() {
+    let ctx = ctx();
+    let done = task(&ctx, "合成归档事项", "已完成").await;
+    let args = json!({"task_number":done.number,"kind":"update"});
+    let call = json!({"type":"function_call","call_id":"c1","name":"read_context","arguments":args.to_string()});
+    let mut result = summary("已复核合成事项");
+    result["archived_memory"] = json!([]);
+    let message =
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":result.to_string()}]});
+    let (url, requests) = crate::testing::serve(
+        [call, message]
+            .map(|item| ("application/json", json!({"status":"completed","output":[item]}).to_string()))
+            .into(),
+    );
+    ctx.config
+        .update(&ctx.db, |cfg| {
+            cfg.ai_connections.push(crate::config::Connection {
+                id: "fixture".into(),
+                driver: "api".into(),
+                base_url: format!("{url}/v1"),
+                responses: true,
+                stream: false,
+                ..Default::default()
+            });
+            cfg.model_profiles.as_mut().unwrap().review.as_mut().unwrap().model = "fixture".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    ctx.db.set_credential("fixture".into(), "synthetic".into()).await.unwrap();
+    let report = dispatch(&ctx, "archive", json!({})).await.unwrap();
+    assert_eq!(report["archive_complete"], true);
+    assert!(get_task(&ctx, &done.id).await.archived);
+    let bodies: Vec<Value> = requests
+        .try_iter()
+        .map(|request| {
+            let (head, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("POST /v1/responses HTTP/"));
+            serde_json::from_str(body).unwrap()
+        })
+        .collect();
+    assert_eq!(bodies.len(), 2);
+    let item = bodies[1]["input"].as_array().unwrap().last().unwrap();
+    assert_eq!((&item["type"], &item["call_id"]), (&json!("function_call_output"), &json!("c1")));
+    let page: Value = serde_json::from_str(item["output"].as_str().unwrap()).unwrap();
+    assert!(page["records"].to_string().contains("manual_edit"));
+}
+
+#[tokio::test]
 async fn no_new_input_reuses_the_last_summary_or_falls_back_without_ai() {
     let ctx = ctx();
     let stub = Stub::new(&ctx);
@@ -515,7 +564,7 @@ async fn restart_fails_unfinished_work_and_keeps_committed_success() {
             },
         )?;
         store::queue_end_archive(c, "queued", "2026-11-04", 2)?;
-        store::queue_morning(c, "m1", "2026-11-04", 3)
+        queue_report(c, "m1", "2026-11-04", 3)
     })
     .await;
     write(&ctx, store::recover).await;
@@ -526,17 +575,92 @@ async fn restart_fails_unfinished_work_and_keeps_committed_success() {
         assert!(a.finished > done.finished);
     }
     let jobs = read(&ctx, store::jobs).await;
-    assert_eq!((jobs[0].status.as_str(), jobs[0].error.as_str()), ("failed", MORNING_RECOVERY_ERROR));
+    assert_eq!((jobs[0].status.as_str(), jobs[0].error.as_str()), ("failed", REPORT_RECOVERY_ERROR));
+}
+
+fn queue_report(c: &Connection, id: &str, day: &str, at: i64) -> Result<()> {
+    let period = ReportJob::manual(&json!({"label":"早报"}), time::now())?;
+    store::put_job(
+        c,
+        &ReportJob {
+            id: id.into(),
+            business_day: day.into(),
+            created: at,
+            status: "queued".into(),
+            source_id: "rule".into(),
+            ..period
+        },
+    )
 }
 
 // ---- reports --------------------------------------------------------------
 
-async fn report_now(ctx: &Ctx, stub: &Stub) -> Result<Value> {
-    reports::report(ctx, stub, "手动报表", Mode::Manual).await
+#[tokio::test]
+async fn deleting_a_report_keeps_shared_details_tasks_and_schedules() {
+    let ctx = ctx();
+    let task = task(&ctx, "合成事项", "待处理").await;
+    let report = report_now(&ctx, &Stub::new(&ctx)).await.unwrap();
+    let id = report["id"].as_str().unwrap().to_owned();
+    write(&ctx, move |c| {
+        let shared: String =
+            c.query_row("SELECT item FROM report_rows WHERE report_id=?1 AND section='tasks'", [id], |r| r.get(0))?;
+        store::put_report(c, &json!({"id":"old","time":1,"label":"早报","tasks":[shared]}))?;
+        store::put_report(c, &json!({"id":"archive","time":2,"attempt_id":"a"}))?;
+        Ok(())
+    })
+    .await;
+    let revision = read(&ctx, store::reports_revision).await;
+    assert_eq!(dispatch(&ctx, "report_delete", json!({"id":report["id"]})).await.unwrap(), true);
+    let revision_after = read(&ctx, store::reports_revision).await;
+    assert_ne!(revision, revision_after);
+    let detail =
+        dispatch(&ctx, "report_detail", json!({"id":"old","section":"tasks","revision":revision_after})).await.unwrap();
+    assert_eq!(detail["rows"][0]["title"], "合成事项");
+    read(&ctx, |c| {
+        assert_eq!(c.query_row("SELECT count(*) FROM report_rows", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(c.query_row("SELECT count(*) FROM report_items", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    })
+    .await;
+    for id in [&report["id"], &json!("archive")] {
+        assert_eq!(dispatch(&ctx, "report_delete", json!({"id":id})).await.unwrap_err().0, "找不到可删除的报表");
+    }
+    assert_eq!(read(&ctx, store::reports_revision).await, revision_after);
+    ctx.db.delete_report("old".into()).await.unwrap();
+    read(&ctx, |c| {
+        assert!(!c.prepare("SELECT 1 FROM report_items")?.exists([])?);
+        assert_eq!(store::reports(c)?[0]["id"], "archive");
+        assert_eq!(crate::data::schedules::list(c)?[0].title, "早报");
+        Ok(())
+    })
+    .await;
+    assert_eq!(get_task(&ctx, &task.id).await, task);
 }
 
 #[tokio::test]
-async fn reports_summarize_reuse_unchanged_material_and_keep_failures() {
+async fn deleting_a_generating_report_stops_the_next_batch_and_the_final_write() {
+    let ctx = ctx();
+    for title in ["甲", "乙"] {
+        task(&ctx, title, "待处理").await;
+    }
+    for max_delta in [Some(1), None] {
+        let stub = Stub { max_delta, ..Stub::new(&ctx) }.during(|c| {
+            let n = c.execute("DELETE FROM reports WHERE body ->> '$.summary_status'='pending'", [])?;
+            assert_eq!(n, 1);
+            Ok(())
+        });
+        assert_eq!(report_now(&ctx, &stub).await.unwrap_err().0, "报表已删除");
+        assert_eq!(stub.calls(), 1);
+        assert!(read(&ctx, store::reports).await.is_empty());
+    }
+}
+
+async fn report_now(ctx: &Ctx, stub: &Stub) -> Result<Value> {
+    reports::report(ctx, stub, ReportJob::manual(&json!({}), time::now())?, Mode::Manual).await
+}
+
+#[tokio::test]
+async fn each_requested_report_runs_independently_and_keeps_failures() {
     let ctx = ctx();
     let t = task(&ctx, "整理周报", "待处理").await;
     let stub = Stub::new(&ctx).reply(Ok(json!({"summary": "周报待整理"})));
@@ -549,15 +673,11 @@ async fn reports_summarize_reuse_unchanged_material_and_keep_failures() {
     assert_eq!(sent.payload["_trigger"], "manual_report");
     assert_eq!(sent.payload["report_tasks"][0]["title"], "整理周报");
     assert_eq!(sent.payload["delta"].as_array().unwrap().len(), 1);
-    assert_eq!(cursor(&ctx, REPORT_CURSOR).await, read(&ctx, store::max_seq).await);
-
-    // Nothing new: the previous summary is reused without a model call.
+    assert_eq!(cursor(&ctx, ARCHIVE_CURSOR).await, 0);
     let again = report_now(&ctx, &stub).await.unwrap();
-    assert_eq!(again["summary_status"], "reused");
-    assert_eq!(again["ai_summary"], first["ai_summary"]);
-    assert_eq!(again["previous_report"]["id"], first["id"]);
-    assert!(again["finished"].as_i64() > first["finished"].as_i64());
-    assert_eq!(stub.calls(), 1);
+    assert_eq!(again["summary_status"], "done");
+    assert_ne!(again["id"], first["id"]);
+    assert_eq!(stub.calls(), 2);
 
     // A model error stays in the report, which is still returned.
     write(&ctx, move |c| {
@@ -641,9 +761,9 @@ async fn report_details_are_paged_frozen_and_revision_checked() {
 
     // The catalogue: the newest in summary form, older ones as rows.
     report_now(&ctx, &stub).await.unwrap();
-    let catalog = read(&ctx, store::catalog).await;
+    let catalog = read(&ctx, |c| Ok(store::query(c, &json!({}))?["rows"].as_array().unwrap().clone())).await;
     assert_eq!(catalog.len(), 2);
-    assert_eq!(catalog[0]["summary_status"], "reused");
+    assert_eq!(catalog[0]["summary_status"], "done");
     assert_eq!(catalog[1].as_object().unwrap().keys().collect::<Vec<_>>(), ["date", "id", "label", "time"]);
     assert_ne!(read(&ctx, store::reports_revision).await, revision);
 }
@@ -710,165 +830,73 @@ fn task_briefs_keep_a_real_summary_and_drop_a_cut_description() {
 }
 
 #[tokio::test]
-async fn reports_start_after_the_last_archive_and_keep_an_unsummarized_delta() {
+async fn reports_use_the_selected_window_even_after_archive_or_a_failed_report() {
     let ctx = ctx();
-    task(&ctx, "核对合同", "待处理").await;
+    let first = task(&ctx, "合同", "待处理").await;
     manual(&ctx, &Stub::new(&ctx)).await.unwrap();
-    write(&ctx, |c| task_edit(c, "跟进发票")).await;
-    let only_new = |stub: &Stub| {
-        let sent = stub.seen.lock().unwrap()[0].payload.clone();
-        let delta = sent["delta"].as_array().unwrap().clone();
-        assert_eq!(delta.len(), 1, "changes before the archive stay out");
-        assert_eq!(sent["report_tasks"].as_array().unwrap().len(), 2, "open tasks are all read");
-        delta[0]["task_id"].clone()
-    };
-
-    let stub = Stub::new(&ctx).reply(Err(Error::new("模型超时")));
-    assert_eq!(report_now(&ctx, &stub).await.unwrap()["summary_status"], "failed");
-    let failed = only_new(&stub);
-    assert_eq!(cursor(&ctx, REPORT_CURSOR).await, 0, "a failed summary keeps its delta");
-
-    let stub = Stub::new(&ctx).reply(Ok(json!({"summary": "跟进发票"})));
-    assert_eq!(report_now(&ctx, &stub).await.unwrap()["summary_status"], "done");
-    assert_eq!(only_new(&stub), failed);
-    assert_eq!(cursor(&ctx, REPORT_CURSOR).await, read(&ctx, store::max_seq).await);
-    assert_eq!(report_now(&ctx, &stub).await.unwrap()["summary_status"], "reused");
+    let saved = cursor(&ctx, ARCHIVE_CURSOR).await;
+    task(&ctx, "发票", "待处理").await;
+    let job = ReportJob::manual(&json!({"label":"周报","period":"1:week"}), time::now()).unwrap();
+    let failed = Stub::new(&ctx).reply(Err(Error::new("模型超时")));
+    assert_eq!(reports::report(&ctx, &failed, job.clone(), Mode::Manual).await.unwrap()["summary_status"], "failed");
+    let again = Stub::new(&ctx).reply(Ok(json!({"summary":"两项"})));
+    let report = reports::report(&ctx, &again, job, Mode::Manual).await.unwrap();
+    let material = |s: &Stub| s.seen.lock().unwrap()[0].payload["delta"].clone();
+    assert_eq!(material(&failed), material(&again));
+    assert!(material(&again).as_array().unwrap().iter().any(|r| r["task_id"] == first.id));
+    assert_eq!(report["task_count"], 2);
+    assert_eq!(cursor(&ctx, ARCHIVE_CURSOR).await, saved);
 }
 
 #[tokio::test]
-async fn reports_batch_only_the_changes_inside_the_lookback() {
+async fn report_batches_only_changes_in_the_selected_period() {
     let ctx = ctx();
-    let now = time::now();
+    let at = time::now();
     for (i, days) in [10, 10, 8, 3, 0].into_iter().enumerate() {
         task(&ctx, &format!("事项{i}"), "待处理").await;
-        let at = now - days * time::DAY;
         write(&ctx, move |c| {
-            c.execute("UPDATE task_audit SET time = ?1 WHERE seq = (SELECT max(seq) FROM task_audit)", [at])?;
+            c.execute(
+                "UPDATE task_audit SET time=?1 WHERE seq=(SELECT max(seq) FROM task_audit)",
+                [at - days * time::DAY],
+            )?;
             Ok(())
         })
         .await;
     }
-    let sent = |stub: &Stub| stub.seen.lock().unwrap()[0].payload["delta"].as_array().unwrap().len();
-
-    let stub = Stub { max_delta: Some(3), ..Stub::new(&ctx) }.reply(Err(Error::new("模型超时")));
-    let r = report_now(&ctx, &stub).await.unwrap();
-    assert_eq!(sent(&stub), 2);
-    assert_eq!(r["tasks"].as_array().unwrap().len(), 5);
-    assert_eq!(r["delta"].as_array().unwrap().len(), 2);
-
+    let job = ReportJob::manual(&json!({"period":"1:week"}), time::now()).unwrap();
     let stub = Stub { max_delta: Some(1), ..Stub::new(&ctx) }
-        .reply(Ok(json!({"summary": "前三天的进展"})))
-        .reply(Err(Error::new("第二批失败")));
-    let failed = report_now(&ctx, &stub).await.unwrap();
-    assert_eq!(failed["summary_error"], "第二批失败");
-    assert_eq!(cursor(&ctx, REPORT_CURSOR).await, 0);
-
-    let stub = Stub { max_delta: Some(1), ..Stub::new(&ctx) }
-        .reply(Ok(json!({"summary": "前三天的进展"})))
-        .reply(Ok(json!({"summary": "整份报表"})));
-    let r = report_now(&ctx, &stub).await.unwrap();
+        .reply(Ok(json!({"summary":"第一批"})))
+        .reply(Ok(json!({"summary":"整份报表"})));
+    let r = reports::report(&ctx, &stub, job, Mode::Manual).await.unwrap();
     let calls = stub.seen.lock().unwrap();
+    assert_eq!(r["delta_count"], 2);
+    assert_eq!(r["task_count"], 5);
     assert_eq!(calls.len(), 2);
-    assert!(calls.iter().all(|c| c.payload["delta"].as_array().unwrap().len() == 1));
-    assert_eq!(calls[0].payload["delta"][0]["task_id"], r["delta"][0]["task_id"]);
-    assert_eq!(calls[1].payload["delta"][0]["task_id"], r["delta"][1]["task_id"]);
-    assert_eq!(calls[1].payload["previous_summary"]["summary"], "前三天的进展");
+    assert_ne!(calls[0].payload["delta"][0]["task_id"], calls[1].payload["delta"][0]["task_id"]);
+    assert_eq!(calls[1].payload["previous_summary"]["summary"], "第一批");
     assert_eq!(r["ai_summary"]["summary"], "整份报表");
 }
 
 #[tokio::test]
-async fn reports_always_read_open_tasks_and_look_back_only_to_the_last_success_or_seven_days() {
+async fn end_date_uses_the_historical_status_and_includes_simultaneous_changes() {
     let ctx = ctx();
-    let at = time::now();
-    let week = at - 7 * time::DAY;
-    let yesterday = at - time::DAY;
-    let times = [week - time::DAY, week - 1, week, yesterday - 1, yesterday + 1, at - time::HOUR];
-    let ids = write(&ctx, move |c| {
-        let mut ids = Vec::new();
-        for (i, changed) in times.into_iter().enumerate() {
-            let t = crate::data::tasks::edit(c, &json!({"task": {"title": format!("合成事项{i}")}}))?;
-            let id = t["id"].as_str().unwrap();
-            let archived = (1..=4).contains(&i);
-            c.execute(
-                "UPDATE tasks SET archived=?1, archived_at=?2, updated=?3 WHERE id=?4",
-                rusqlite::params![
-                    archived,
-                    if archived { changed } else { 0 },
-                    if archived { at } else { changed },
-                    id
-                ],
-            )?;
-            c.execute("UPDATE task_audit SET time=?1 WHERE task_id=?2", rusqlite::params![changed, id])?;
-            ids.push(id.to_string());
-        }
-        c.execute(
-            "INSERT INTO archive_attempts(id, trigger, status, created, finished)
-                   VALUES ('failed', 'manual_archive', 'failed', ?1, ?1)",
-            [at],
-        )?;
-        Ok(ids)
-    })
-    .await;
-    for (success, task_rows, changes) in [
-        (None, vec![0usize, 2, 3, 4, 5], vec![2usize, 3, 4, 5]),
-        (Some(week - time::DAY), vec![0, 2, 3, 4, 5], vec![2, 3, 4, 5]),
-        (Some(yesterday), vec![0, 4, 5], vec![4, 5]),
-    ] {
-        if let Some(finished) = success {
-            write(&ctx, move |c| {
-                c.execute(
-                    "INSERT INTO archive_attempts(id, trigger, status, created, started, finished)
-                           VALUES (?1, 'manual_archive', 'succeeded', ?2, ?2, ?3)",
-                    rusqlite::params![finished.to_string(), finished - time::HOUR, finished],
-                )?;
-                kv::set(c, ARCHIVE_CURSOR, &store::max_seq(c)?)?;
-                Ok(())
-            })
-            .await;
-        }
-        let report = ctx.db.prepare_report("早报".into(), at).await.unwrap();
-        let selected = |section: &str, key: &str| {
-            report[section].as_array().unwrap().iter().map(|row| row[key].as_str().unwrap()).collect::<Vec<_>>()
-        };
-        assert_eq!(selected("tasks", "id"), task_rows.iter().map(|&i| ids[i].as_str()).collect::<Vec<_>>());
-        assert_eq!(selected("delta", "task_id"), changes.iter().map(|&i| ids[i].as_str()).collect::<Vec<_>>());
-    }
-    let stub = Stub::new(&ctx);
-    reports::report(&ctx, &stub, "早报", Mode::Automatic).await.unwrap();
-    let calls = stub.seen.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].payload["_trigger"], "scheduled_report");
-    assert_eq!(calls[0].payload["report_tasks"].as_array().unwrap().len(), 3);
-    assert_eq!(calls[0].payload["delta"].as_array().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn reports_use_audit_order_when_the_archive_and_task_share_a_timestamp() {
-    let ctx = ctx();
-    let at = time::now();
-    let before = task(&ctx, "归档前", "已完成").await;
-    let after = task(&ctx, "归档后", "已完成").await;
+    let initial = task(&ctx, "期末状态", "待处理").await;
+    let boundary = initial.updated + 1000;
+    let archived = initial.clone();
     write(&ctx, move |c| {
-        crate::data::tasks::archive(c, &json!({"id": before.id, "updated": before.updated}))?;
-        c.execute(
-            "INSERT INTO archive_attempts(id, trigger, status, created, finished, report_id)
-                   VALUES ('a', 'manual_archive', 'succeeded', ?1, ?1, 'r')",
-            [at],
-        )?;
-        crate::data::audit::write(c, "archive_commit", "", "", &Value::Null, &json!({"report": "r"}))?;
-        crate::data::tasks::archive(c, &json!({"id": after.id, "updated": after.updated}))?;
-        c.execute("UPDATE tasks SET archived_at=?1", [at])?;
-        c.execute("UPDATE task_audit SET time=?1", [at])?;
-        kv::set(c, ARCHIVE_CURSOR, &store::max_seq(c)?)?;
+        crate::data::tasks::archive(c, &json!({"id":archived.id,"updated":archived.updated,"status":"已完成"}))?;
+        c.execute("UPDATE task_audit SET time=?1 WHERE kind='manual_archive'", [boundary])?;
+        c.execute("UPDATE tasks SET updated=?1,archived_at=?1", [boundary])?;
         Ok(())
     })
     .await;
-    let report = ctx.db.prepare_report("早报".into(), at + time::HOUR).await.unwrap();
-    assert_eq!(report["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(report["tasks"][0]["title"], "归档后");
-    assert_eq!(report["delta"].as_array().unwrap().len(), 1);
-    assert_eq!(report["delta"][0]["task_id"], report["tasks"][0]["id"]);
-    assert_eq!(report["delta"][0]["kind"], "manual_archive");
+    let job = ReportJob { label: "期末".into(), since: initial.created - 1, until: boundary, ..Default::default() };
+    let stub = Stub::new(&ctx).reply(Ok(json!({"summary":"截止时仍待处理"})));
+    let first = reports::report(&ctx, &stub, job.clone(), Mode::Manual).await.unwrap();
+    assert_eq!(first["status_counts"]["待处理"], 1);
+    assert_eq!(first["delta_count"], 1);
+    let second = reports::report(&ctx, &stub, ReportJob { until: boundary + 1, ..job }, Mode::Manual).await.unwrap();
+    assert_eq!(second["delta_count"], 2);
 }
 
 #[tokio::test]
@@ -1078,78 +1106,113 @@ async fn outcome_prefers_later_then_successful_and_truncation_keeps_it() {
 
     // A finished job without a time sorts at the start of its day.
     write(&ctx, |c| {
-        store::put_job(c, &MorningJobRow::failed("m", "2026-11-04"))?;
+        store::put_job(c, &ReportJobRow::failed("m", "2026-11-04"))?;
         Ok(())
     })
     .await;
     let o = read(&ctx, store::outcome).await.unwrap();
-    assert_eq!((o.kind, o.label.as_str(), o.finished), ("morning", "早报", time::day_start("2026-11-04").unwrap()));
+    assert_eq!(
+        (o.kind, o.label.as_str(), o.finished),
+        ("scheduled_report", "早报", time::day_start("2026-11-04").unwrap())
+    );
 
     // Sixty pending reports do not push the latest report outcome out.
     write(&ctx, |c| {
-        c.execute("DELETE FROM morning_jobs", [])?;
+        c.execute("DELETE FROM report_jobs", [])?;
         c.execute("DELETE FROM reports WHERE id IN ('batch', 'partial')", [])?;
         for i in 0..60 {
             store::put_report(c, &json!({"id": format!("p{i}"), "time": 100 + i, "summary_status": "pending"}))?;
         }
-        store::truncate(c)
+        store::truncate(c, 3)
     })
     .await;
     let ids: Vec<String> =
         read(&ctx, store::reports).await.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
-    assert_eq!(ids.len(), store::REPORT_LIMIT);
+    assert_eq!(ids.len(), 62);
     assert_eq!(ids.last().unwrap(), "ok");
-    assert!(!ids.contains(&"pending".to_string()) && !ids.contains(&"p0".to_string()));
+    assert!(ids.contains(&"pending".to_string()) && ids.contains(&"p0".to_string()));
 }
 
-struct MorningJobRow;
+struct ReportJobRow;
 
-impl MorningJobRow {
-    fn failed(id: &str, day: &str) -> MorningJob {
-        MorningJob {
+impl ReportJobRow {
+    fn failed(id: &str, day: &str) -> ReportJob {
+        ReportJob {
             id: id.into(),
             business_day: day.into(),
             status: "failed".into(),
             error: "x".into(),
             created: 1,
             finished: 0,
+            label: "早报".into(),
+            ..Default::default()
         }
     }
 }
 
 #[tokio::test]
-async fn morning_jobs_run_once_and_record_their_result() {
+async fn report_jobs_run_once_and_record_their_result() {
     let ctx = ctx();
     task(&ctx, "晨会准备", "待处理").await;
-    write(&ctx, |c| store::queue_morning(c, "m1", "2026-11-05", 1)).await;
-    write(&ctx, |c| store::queue_morning(c, "m1", "2026-11-05", 2)).await;
+    write(&ctx, |c| queue_report(c, "m1", "2026-11-05", 1)).await;
+    write(&ctx, |c| queue_report(c, "m1", "2026-11-05", 2)).await;
     assert_eq!(read(&ctx, store::jobs).await.len(), 1, "a claim queues once");
     let stub = Stub::new(&ctx).reply(Ok(json!({"summary": "早"})));
-    let job = reports::morning_tick(&ctx, &stub).await.unwrap().unwrap();
+    let job = reports::scheduled_tick(&ctx, &stub).await.unwrap().unwrap();
     assert_eq!((job.status.as_str(), job.error.as_str()), ("succeeded", ""));
     let r = read(&ctx, |c| store::first_report(c)).await.unwrap();
     assert_eq!((r["label"].as_str(), r["finished"].as_i64()), (Some("早报"), Some(job.finished)));
     assert_eq!(stub.seen.lock().unwrap()[0].payload["_trigger"], "scheduled_report");
-    assert!(reports::morning_tick(&ctx, &stub).await.unwrap().is_none(), "nothing queued");
+    assert!(reports::scheduled_tick(&ctx, &stub).await.unwrap().is_none(), "nothing queued");
 
     write(&ctx, |c| task_edit(c, "新事项")).await;
-    write(&ctx, |c| store::queue_morning(c, "m2", "2026-11-06", 3)).await;
+    write(&ctx, |c| queue_report(c, "m2", "2026-11-06", 3)).await;
     let stub = Stub::new(&ctx).reply(Err(Error::new("模型不可用")));
-    let job = reports::morning_tick(&ctx, &stub).await.unwrap().unwrap();
+    let job = reports::scheduled_tick(&ctx, &stub).await.unwrap().unwrap();
     assert_eq!((job.status.as_str(), job.error.as_str()), ("failed", "模型不可用"));
-    assert!(reports::morning_tick(&ctx, &stub).await.unwrap().is_none(), "failures are not retried");
+    assert!(reports::scheduled_tick(&ctx, &stub).await.unwrap().is_none(), "failures are not retried");
     let o = read(&ctx, store::outcome).await.unwrap();
-    assert_eq!((o.kind, o.id.as_str()), ("morning", "m2"));
+    assert_eq!((o.kind, o.id.as_str()), ("scheduled_report", "m2"));
 
     // A queued archive blocks the summary; the job fails with its reason.
     write(&ctx, |c| task_edit(c, "再一件")).await;
     write(&ctx, |c| {
         store::queue_end_archive(c, "end", "2026-11-06", 4)?;
-        store::queue_morning(c, "m3", "2026-11-07", 4)
+        queue_report(c, "m3", "2026-11-07", 4)
     })
     .await;
-    let job = reports::morning_tick(&ctx, &stub).await.unwrap().unwrap();
+    let job = reports::scheduled_tick(&ctx, &stub).await.unwrap().unwrap();
     assert_eq!((job.status.as_str(), job.error.as_str()), ("failed", ARCHIVE_BUSY));
+}
+
+#[tokio::test]
+async fn scheduled_report_waits_while_a_manual_report_prepares_its_input() {
+    let ctx = ctx();
+    write(&ctx, |c| queue_report(c, "scheduled", "2026-11-05", 1)).await;
+    let model = Stub::new(&ctx);
+    let mut manual = std::pin::pin!(report_now(&ctx, &model));
+    tokio::select! {
+        biased;
+        r = &mut manual => panic!("expected the manual report to be preparing, got {r:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(running(&ctx));
+    assert_eq!(report_now(&ctx, &model).await.unwrap_err().0, "已有报表正在生成");
+    let mut changes = ctx.db.changes();
+    let mut scheduled = std::pin::pin!(reports::scheduled_tick(&ctx, &model));
+    loop {
+        tokio::select! {
+            result = &mut scheduled => panic!("scheduled report ended before the manual report: {result:?}"),
+            _ = changes.changed() => {}
+        }
+        if read(&ctx, store::jobs).await[0].status == "running" {
+            break;
+        }
+    }
+    let (job, first) = tokio::join!(biased; scheduled, manual);
+    assert_eq!(first.unwrap()["summary_status"], "done");
+    assert_eq!(job.unwrap().unwrap().status, "succeeded");
+    assert_eq!(model.calls(), 2);
 }
 
 #[tokio::test]
@@ -1160,7 +1223,15 @@ async fn a_report_waits_for_a_running_analysis_instead_of_failing() {
     let stub = Arc::new(Stub::new(&ctx).reply(Ok(json!({"summary": "早"}))));
     let report = {
         let (ctx, stub) = (ctx.clone(), stub.clone());
-        tokio::spawn(async move { reports::report_result(&ctx, stub.as_ref(), "早报", Mode::Automatic).await })
+        tokio::spawn(async move {
+            reports::report_result(
+                &ctx,
+                stub.as_ref(),
+                ReportJob::manual(&json!({"label":"早报"}), time::now()).unwrap(),
+                Mode::Automatic,
+            )
+            .await
+        })
     };
     while !running(&ctx) {
         tokio::task::yield_now().await;
@@ -1345,7 +1416,7 @@ async fn retention_removes_processed_audit_and_old_archived_tasks_only() {
         Ok((seqs, cited))
     })
     .await;
-    assert!(write(&ctx, move |c| store::prune(c, 30, at)).await);
+    assert!(write(&ctx, move |c| store::prune(c, 30, 365, at)).await);
 
     let left: Vec<i64> = read(&ctx, |c| {
         Ok(c.prepare("SELECT seq FROM task_audit ORDER BY seq")?
@@ -1372,14 +1443,14 @@ async fn retention_removes_processed_audit_and_old_archived_tasks_only() {
     assert_eq!(digest["tasks"]["statuses"][0], json!({"name": "已完成", "count": 2}));
     assert!(!digest.to_string().contains("甲"), "only counts are kept");
     // A second pass finds nothing more to remove.
-    assert!(!write(&ctx, move |c| store::prune(c, 30, at)).await);
+    assert!(!write(&ctx, move |c| store::prune(c, 30, 365, at)).await);
 }
 
 #[tokio::test]
 async fn history_keeps_latest_reported_and_restored_groups() {
     let ctx = ctx();
     let at = crate::time::now();
-    let old = at - (store::HISTORY_DAYS + 1) * crate::time::DAY;
+    let old = at - (365 + 1) * crate::time::DAY;
     write(&ctx, move |c| {
         for (id, action, restored) in
             [("g1", "archive", ""), ("g2", "archive", ""), ("g3", "archive", ""), ("g4", "rollback", "g1")]
@@ -1400,12 +1471,12 @@ async fn history_keeps_latest_reported_and_restored_groups() {
         Ok(())
     })
     .await;
-    assert!(write(&ctx, move |c| store::prune_history(c, at)).await);
+    assert!(write(&ctx, move |c| store::prune_history(c, at - 365 * time::DAY)).await);
     let ids: Vec<String> = read(&ctx, |c| Ok(store::groups(c)?.into_iter().map(|g| g.id).collect())).await;
     assert_eq!(ids, ["g1", "g3", "g4"], "g2 is the only unreferenced old group");
     let attempts: Vec<String> = read(&ctx, |c| Ok(store::attempts(c)?.into_iter().map(|a| a.id).collect())).await;
     assert_eq!(attempts, ["a2"], "the newest attempt (also the latest outcome) stays");
-    assert!(!write(&ctx, move |c| store::prune_history(c, at)).await);
+    assert!(!write(&ctx, move |c| store::prune_history(c, at - 365 * time::DAY)).await);
 }
 
 // ---- state ----------------------------------------------------------------
@@ -1415,9 +1486,8 @@ async fn state_carries_archive_parts_and_scopes_reports_and_evolution() {
     let ctx = ctx();
     task(&ctx, "甲", "已完成").await;
     manual(&ctx, &Stub::new(&ctx)).await.unwrap();
-    let reports_page = dispatch(&ctx, "state", json!({"page": "reports"})).await.unwrap();
+    let reports_page = dispatch(&ctx, "state", json!({"page": "archives"})).await.unwrap();
     assert_eq!(reports_page["archive_attempt"]["status"], "succeeded");
-    assert_eq!(reports_page["morning_jobs"], json!([]));
     assert_eq!(reports_page["report_outcome"]["kind"], "archive");
     assert_eq!(reports_page["reports"].as_array().unwrap().len(), 1);
     assert!(reports_page["reports_revision"].is_string() && reports_page.get("evolution").is_none());
@@ -1433,9 +1503,7 @@ async fn state_carries_archive_parts_and_scopes_reports_and_evolution() {
         .unwrap();
     let two = dispatch(&ctx, "state", json!({"page": "reports"})).await.unwrap();
     assert_eq!((two["reports"][0]["id"].as_str(), two["reports"][0]["task_count"].as_i64()), (Some("newer"), Some(2)));
-    let older = two["reports"][1].as_object().unwrap();
-    assert!(older.keys().all(|k| ["id", "label", "date", "time"].contains(&k.as_str())), "older reports stay folded");
-    assert_eq!(older["id"], reports_page["reports"][0]["id"]);
+    assert_eq!(two["reports"].as_array().unwrap().len(), 1, "archive receipts have their own catalogue");
 
     let tasks_page = dispatch(&ctx, "state", json!({"page": "tasks"})).await.unwrap();
     assert!(tasks_page["archive_attempt"].is_object(), "always present");
@@ -1500,4 +1568,80 @@ async fn pending_learning_after(details: &'static [&'static str]) -> bool {
 async fn pending_learning_looks_past_pages_of_other_audits() {
     assert!(pending_learning_after(&["start", "block", "start", "block", "start", "dismiss"]).await);
     assert!(!pending_learning_after(&["start", "block", "start", "block", "start"]).await);
+}
+
+#[tokio::test]
+async fn retention_compacts_processed_detail_and_keeps_surviving_versions_readable() {
+    let ctx = ctx();
+    let t = task(&ctx, "旧标题", "待处理").await;
+    let at = time::now();
+    let old = t.id.clone();
+    write(&ctx, move |c| {
+        let mut task = t;
+        for title in ["中间标题", "近期标题", "当前标题"] {
+            crate::data::tasks::edit(
+                c,
+                &json!({"task":{"id":task.id,"updated":task.updated,"title":title,"description":"历史正文"}}),
+            )?;
+            task = crate::data::tasks::get(c, &task.id)?.unwrap();
+        }
+        let seq = store::max_seq(c)?;
+        c.execute("UPDATE task_audit SET time=?1 WHERE seq<=?2", rusqlite::params![at - 91 * time::DAY, seq - 2])?;
+        kv::set(c, ARCHIVE_CURSOR, &seq)?;
+        for (id, days) in [("过期", 366), ("保留", 364)] {
+            store::put_report(c, &json!({"id":id,"time":at-days*time::DAY,"label":id,"summary_status":"done"}))?;
+        }
+        for (id,days) in [("expired",366),("brief",91),("detailed",80)] {
+            let end=at-days*time::DAY;
+            c.execute("INSERT INTO tool_runs(id,request_id,purpose,tools,started,finished,status,answer) VALUES(?1,?1,'test','[]',?2,?2,'completed','结果')",rusqlite::params![id,end])?;
+            c.execute("INSERT INTO tool_calls(run_id,seq,call_id,tool_id,tool,arguments,started,finished,stdout) VALUES(?1,1,'call','t','t','{}',?2,?2,'输出')",rusqlite::params![id,end])?;
+            c.execute("INSERT INTO tool_call_tasks VALUES(?1,'call',?2)",rusqlite::params![id,old])?;
+        }
+        store::prune(c, 90, 365, at)?;
+        let calls:Vec<(String,Option<String>)>=c.prepare("SELECT run_id,stdout FROM tool_calls ORDER BY run_id")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(calls,[("brief".into(),None),("detailed".into(),Some("输出".into()))]);
+        assert_eq!(c.query_row("SELECT count(*) FROM tool_call_tasks",[],|r|r.get::<_,i64>(0))?,2);
+        let brief: String =
+            c.query_row("SELECT after FROM audit_history WHERE task_id=?1 ORDER BY seq LIMIT 1", [&old], |r| r.get(0))?;
+        let brief: Value = serde_json::from_str(&brief)?;
+        assert_eq!(brief["title"], "旧标题");
+        assert_eq!(brief["detail_expired"], true);
+        assert!(brief.get("description").is_none());
+        let (before, after): (String, String) = c.query_row(
+            "SELECT before,after FROM audit_history WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+            [&old],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(serde_json::from_str::<Value>(&before)?["title"], "近期标题");
+        assert_eq!(serde_json::from_str::<Value>(&after)?["description"], "历史正文");
+        assert_eq!(crate::data::tasks::get(c, &old)?.unwrap().title, "当前标题");
+        assert_eq!(store::reports(c)?.iter().map(|v| &v["id"]).collect::<Vec<_>>(), [&json!("保留")]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reports_filter_by_generated_date_text_and_original_schedule_identity() {
+    let ctx = ctx();
+    write(&ctx,|c|{
+        let at=time::day_start("2026-02-18").unwrap();
+        let s=crate::data::schedules::edit(c,&json!({"schedule":{"title":"新名称","frequency":"daily","time":"09:00","report_period":"1:week"}}))?;
+        for (id,source,label,when) in [("before","","旧日报",at-1),("manual","","手写月报",at),("sched",s["id"].as_str().unwrap(),"原名称",at+1)] {
+            store::put_report(c,&json!({"id":id,"source_id":source,"label":label,"time":when,"summary_status":"done","ai_summary":{"summary":"季度核对"}}))?;
+        }
+        let range=json!({"from":"2026-02-18","to":"2026-02-18","query":"核对"});
+        let mut p=range.clone();p["source"]=json!("");
+        assert_eq!(store::query(c,&p)?["rows"][0]["id"],"manual");
+        p["source"]=s["id"].clone();
+        assert_eq!(store::query(c,&p)?["rows"][0]["label"],"原名称");
+        assert_eq!(store::query(c,&p)?["sources"][0]["label"],"新名称");
+        crate::data::schedules::delete(c,&s)?;
+        assert_eq!(store::query(c,&p)?["sources"][0]["label"],"原名称");
+        assert_eq!(store::query(c,&range)?["rows"].as_array().unwrap().len(),2);
+        for (needle, matches) in [("summary", 0), ("核对", 3), ("手写", 1)] {
+            assert_eq!(store::query(c, &json!({"query":needle}))?["rows"].as_array().unwrap().len(), matches);
+        }
+        Ok(())
+    }).await;
 }

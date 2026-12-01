@@ -365,6 +365,9 @@ pub fn prepare(policies: &Policies, route: &Route, payload: &Value, runtime: &Va
     };
     let body = || shishi_api::openai::initial_request_body(&route.model, effort, &prompt, &schema, &definitions);
     let wire_chars = match driver {
+        "api" if route.connection.responses => {
+            json_words(&shishi_api::openai::responses_body(&body(), route.connection.stream, None))
+        }
         "api" | "codex" => json_words(&body()),
         "dsh" => super::native::body_input_chars(&schema, &body()),
         _ => 0,

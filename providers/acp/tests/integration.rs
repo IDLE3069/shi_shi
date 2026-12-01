@@ -93,6 +93,8 @@ fn initialize_session_prompt_metadata_and_usage() {
     assert_eq!(session.current_model_route(), Some(("mock".into(), "mock-model".into())));
     assert_eq!(session.effort_option().map(|o| o.current_value.as_str()), Some("low"));
     assert_eq!(session.find_model_value("mock", "other-model"), Some("[\"mock\",\"other-model\"]".into()));
+    assert_eq!(session.find_model_value("", "mock-model"), session.model_value);
+    assert!(session.find_model_value("unconfigured", "mock-model").is_none());
     assert!(session.find_model_value("mock", "missing").is_none());
     assert!(session.find_effort_value("high").is_some());
     assert!(session.find_effort_value("max").is_none());
@@ -105,7 +107,11 @@ fn initialize_session_prompt_metadata_and_usage() {
         Err(ClientError::EffortNotAdvertised(_))
     ));
 
-    client.select_model("mock-session-1", "mock", "other-model", RPC_TIMEOUT).unwrap();
+    let models = &session.model_option().unwrap().choices;
+    let alternate = client.model_efforts(&session, &models[1], RPC_TIMEOUT).unwrap();
+    assert!(alternate.iter().any(|e| e.value == "high") && !alternate.iter().any(|e| e.value == "low"));
+    assert!(client.model_efforts(&session, &models[0], RPC_TIMEOUT).unwrap().iter().any(|e| e.value == "low"));
+    client.select_model("mock-session-1", "", "other-model", RPC_TIMEOUT).unwrap();
     client.select_effort("mock-session-1", "high", RPC_TIMEOUT).unwrap();
     let selected = client.session("mock-session-1").unwrap();
     assert_eq!(selected.model_value.as_deref(), Some("[\"mock\",\"other-model\"]"));

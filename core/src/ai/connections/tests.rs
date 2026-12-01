@@ -78,15 +78,21 @@ async fn default_codex_edit_uses_its_own_snapshot_and_normalizes_default_fields(
 
 #[tokio::test]
 async fn changed_api_address_never_reuses_saved_key() {
-    let (_root, ctx) = ctx("connections-api");
-    let saved = save_connection(&ctx, json!({"connection":api("fixture"),"expected":null})).await.unwrap();
+    let (root, ctx) = ctx("connections-api");
+    let saved =
+        save_connection(&ctx, json!({"connection":api("fixture"),"expected":null,"key":"synthetic"})).await.unwrap();
     let mut edited = saved["connection"].clone();
+    assert_eq!(edited["responses"], false);
+    edited["responses"] = json!(true);
+    let updated = save_connection(&ctx, json!({"connection":edited,"expected":saved["connection"]})).await.unwrap();
+    assert_eq!(updated["connection"]["credential_id"], saved["connection"]["credential_id"]);
+    assert!(ConfigStore::load(root.join("config.json")).unwrap().get().connection("fixture").unwrap().responses);
     edited["base_url"] = json!("https://other.example/v1");
     let e = connection_models(&ctx, &json!({"connection":edited})).await.unwrap_err();
     assert_eq!(e.0, "地址已修改，请重新填写密钥后检测");
-    let e = save_connection(&ctx, json!({"connection":edited,"expected":saved["connection"]})).await.unwrap_err();
+    let e = save_connection(&ctx, json!({"connection":edited,"expected":updated["connection"]})).await.unwrap_err();
     assert_eq!(e.0, "地址已修改，请重新填写密钥后保存");
-    let both = json!({"connection":saved["connection"],"key":"synthetic","clear_key":true});
+    let both = json!({"connection":updated["connection"],"key":"synthetic","clear_key":true});
     assert_eq!(save_connection(&ctx, both).await.unwrap_err().0, "请在替换密钥和清除密钥中选择一种操作");
 }
 

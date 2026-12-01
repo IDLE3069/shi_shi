@@ -1,8 +1,5 @@
-//! The SS tool loop over an OpenAI-compatible model: Chat Completions, or
-//! the Responses API of a ChatGPT sign-in (Codex's backend). The loop keeps
-//! the conversation in Chat form; the Responses wire converts it on the way
-//! out and its reply back into a Chat message, as yetone/magpie's gateway
-//! does (MIT).
+//! The SS tool loop over Chat Completions and Responses. The Codex wire
+//! follows yetone/magpie's ChatGPT gateway (MIT).
 //!
 //! The caller supplies the prompt, schema, tools and a tool handler. A
 //! final value that fails JSON or schema validation ends the request; a
@@ -43,7 +40,7 @@ impl Endpoint {
             return invalid("query, fragment or userinfo is not allowed");
         }
         let base = url.as_str().trim_end_matches('/');
-        if base.ends_with("/chat/completions") || base.ends_with("/models") {
+        if base.ends_with("/chat/completions") || base.ends_with("/models") || base.ends_with("/responses") {
             return invalid("give the base URL, not an endpoint path");
         }
         Ok(Self(base.to_owned()))
@@ -60,6 +57,8 @@ pub enum ApiErrorKind {
     Timeout,
     #[error("HTTP transport error")]
     Transport,
+    #[error("网络连接已断开")]
+    Disconnected,
     #[error("provider returned HTTP")]
     HttpStatus,
     #[error("provider response exceeded the size limit")]
@@ -72,6 +71,8 @@ pub enum ApiErrorKind {
     Refusal,
     #[error("provider output was truncated")]
     Truncated,
+    #[error("unexpected EOF before the final response event")]
+    IncompleteStream,
     #[error("provider response was malformed")]
     MalformedResponse,
     #[error("provider final content was not valid JSON")]
@@ -119,6 +120,10 @@ impl From<HttpError> for ApiError {
             HttpError::Cancelled => Self::simple(ApiErrorKind::Cancelled),
             HttpError::Timeout => Self::simple(ApiErrorKind::Timeout),
             HttpError::ResponseTooLarge => Self::simple(ApiErrorKind::ResponseTooLarge),
+            HttpError::Disconnected(_) | HttpError::Body | HttpError::Network => {
+                Self::with(ApiErrorKind::Disconnected, e)
+            }
+            HttpError::Protocol => Self::simple(ApiErrorKind::MalformedResponse),
             _ => Self::with(ApiErrorKind::Transport, e),
         }
     }
@@ -128,6 +133,7 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match (self.kind, &self.detail) {
             (ApiErrorKind::HttpStatus, _) => write!(f, "provider returned HTTP {}", self.status.unwrap_or(0)),
+            (ApiErrorKind::Transport | ApiErrorKind::Disconnected, Some(detail)) => f.write_str(detail),
             (kind, Some(detail)) => write!(f, "{kind}: {detail}"),
             (kind, None) => write!(f, "{kind}"),
         }
@@ -376,6 +382,8 @@ pub struct AnalyzeRequest<'a, 'h> {
     pub cancel: &'a AtomicBool,
     /// One deadline for every round of the request.
     pub timeout: Duration,
+    /// Cancellable wait before repeating an interrupted HTTP round.
+    pub reconnect: Option<&'a dyn Fn(Duration)>,
     pub tools: &'a [ToolDefinition],
     pub tool_handler: &'h mut dyn ToolHandler,
     /// Limit of the first request ([`ToolHandler::input_chars`]).
@@ -429,6 +437,7 @@ pub struct ModelInfo {
 #[derive(Clone, Debug)]
 pub enum Wire {
     Chat,
+    Responses,
     /// Codex's ChatGPT backend: Responses only, streamed, with the
     /// model's own instructions and the sign-in's headers.
     Codex {
@@ -458,7 +467,7 @@ impl Client {
 
     pub fn analyze_with_events(
         &self,
-        request: AnalyzeRequest<'_, '_>,
+        mut request: AnalyzeRequest<'_, '_>,
         stream: bool,
         event: &mut dyn FnMut(ApiEvent),
     ) -> Result<AnalysisOutput, ApiError> {
@@ -466,7 +475,12 @@ impl Client {
             return Err(ApiError::with(ApiErrorKind::InvalidConfig, "API credential is not configured"));
         }
         let credential = request.credential;
-        analyze_with_model(request, &mut Http { client: self, credential, stream: stream || self.codex() }, event)
+        let input_limit = if matches!(self.wire, Wire::Responses) { request.input_limit.take() } else { None };
+        analyze_with_model(
+            request,
+            &mut Http { client: self, credential, stream: stream || self.codex(), input_limit },
+            event,
+        )
     }
 
     /// GET `/models`; never a completion call.
@@ -492,7 +506,7 @@ impl Client {
 
     fn headers(&self) -> Vec<(&str, &str)> {
         match &self.wire {
-            Wire::Chat => Vec::new(),
+            Wire::Chat | Wire::Responses => Vec::new(),
             Wire::Codex { headers, .. } => headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
         }
     }
@@ -540,7 +554,6 @@ pub trait ModelRound {
     fn complete(
         &mut self,
         body: &Value,
-        serialized: &str,
         deadline: Instant,
         cancel: &AtomicBool,
         output_base: Option<u64>,
@@ -552,36 +565,44 @@ struct Http<'a> {
     client: &'a Client,
     credential: &'a str,
     stream: bool,
+    input_limit: Option<usize>,
 }
 
 impl ModelRound for Http<'_> {
     fn complete(
         &mut self,
         body: &Value,
-        serialized: &str,
         deadline: Instant,
         cancel: &AtomicBool,
         output_base: Option<u64>,
         event: &mut dyn FnMut(ApiEvent),
     ) -> Result<ModelReply, ApiError> {
-        let key = cache_key(body);
+        let key;
         let mut headers = self.client.headers();
         let (path, wire_body) = match &self.client.wire {
-            Wire::Chat if self.stream => ("/chat/completions", serialized.to_owned()),
+            Wire::Chat if self.stream => ("/chat/completions", body.to_string()),
             Wire::Chat => {
                 let mut body = body.clone();
                 body["stream"] = json!(false);
                 body.as_object_mut().unwrap().remove("stream_options");
                 ("/chat/completions", body.to_string())
             }
+            Wire::Responses => {
+                let payload = responses_body(body, self.stream, None);
+                if self.input_limit.take().is_some_and(|limit| json_words(&payload) > limit) {
+                    return fail(ApiErrorKind::InputLimit);
+                }
+                ("/responses", payload.to_string())
+            }
             Wire::Codex { instructions, .. } => {
                 // The backend keys its prompt cache by these headers.
+                key = cache_key(body);
                 headers.extend([
                     ("Accept", "text/event-stream"),
                     ("session-id", key.as_str()),
                     ("thread-id", key.as_str()),
                 ]);
-                ("/responses", responses_body(body, instructions, &key).to_string())
+                ("/responses", responses_body(body, true, Some((instructions, &key))).to_string())
             }
         };
         let url = self.client.url(path);
@@ -592,19 +613,12 @@ impl ModelRound for Http<'_> {
             cancel: Some(cancel),
             ..HttpRequest::get(&url, deadline.saturating_duration_since(Instant::now()), MAX_RESPONSE_BYTES)
         };
-        let mut collector = StreamCollector::new(output_base, self.client.codex());
-        let mut invalid = false;
-        let mut push = |bytes: &[u8]| {
-            invalid = invalid || collector.push(bytes, event).is_err();
-            !invalid
-        };
-        let response = http_client::send(&request, self.stream.then_some(&mut push as &mut dyn FnMut(&[u8]) -> bool));
+        let mut collector = StreamCollector::new(output_base, &self.client.wire);
+        let mut push = |bytes: &[u8]| collector.push(bytes, event).or(Err(HttpError::Protocol));
+        let response = http_client::send(&request, self.stream.then_some(&mut push as _));
         let response = response.map_err(|e| {
-            let mut error = match () {
-                _ if cancel.load(Ordering::Relaxed) => ApiError::simple(ApiErrorKind::Cancelled),
-                _ if invalid => ApiError::simple(ApiErrorKind::MalformedResponse),
-                _ => e.into(),
-            };
+            let mut error =
+                if cancel.load(Ordering::Relaxed) { ApiError::simple(ApiErrorKind::Cancelled) } else { e.into() };
             error.partial_usage = collector.usage().cloned();
             error
         })?;
@@ -613,34 +627,37 @@ impl ModelRound for Http<'_> {
                 json!({"http_status":response.status,"body":String::from_utf8_lossy(&response.body)}),
             ));
             let error: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-            if body.get("response_format").is_some()
+            if !matches!(self.client.wire, Wire::Responses)
+                && body.get("response_format").is_some()
                 && matches!(response.status, 400 | 422)
                 && unsupported_response_format(&error)
             {
                 return fail(ApiErrorKind::UnsupportedResponseFormat);
             }
             let param = error["error"]["param"].as_str().unwrap_or("");
-            let parameter =
-                ["model", "reasoning_effort", "reasoning.effort", "response_format", "tools", "messages", "max_tokens"]
-                    .into_iter()
-                    .find(|p| *p == param);
+            let parameter = [
+                "model",
+                "reasoning_effort",
+                "reasoning.effort",
+                "response_format",
+                "text.format",
+                "tools",
+                "messages",
+                "input",
+                "max_tokens",
+            ]
+            .into_iter()
+            .find(|p| *p == param);
             return Err(ApiError {
                 status: Some(response.status),
                 parameter,
                 ..ApiError::simple(ApiErrorKind::HttpStatus)
             });
         }
-        let wire = if self.stream {
-            let partial_usage = collector.usage().cloned();
-            collector
-                .finish(event)
-                .map_err(|_| ApiError { partial_usage, ..ApiError::simple(ApiErrorKind::Truncated) })?
-        } else {
-            let value: Value = serde_json::from_slice(&response.body)
-                .map_err(|_| ApiError::simple(ApiErrorKind::MalformedResponse))?;
-            event(ApiEvent::Response(value.clone()));
-            value
-        };
+        let partial_usage = collector.usage().cloned();
+        let (wire, output) = collector
+            .finish((!self.stream).then_some(response.body.as_slice()), event)
+            .map_err(|kind| ApiError { partial_usage, ..ApiError::simple(kind) })?;
         if !wire["error"].is_null() {
             return fail(ApiErrorKind::MalformedResponse);
         }
@@ -648,21 +665,25 @@ impl ModelRound for Http<'_> {
         if choice.is_null() {
             return fail(ApiErrorKind::EmptyResponse);
         }
-        ModelReply::from_message(
+        let mut reply = ModelReply::from_message(
             choice["message"].clone(),
             choice["finish_reason"].as_str().map(String::from),
             wire.get("usage").filter(|u| u.is_object()).cloned(),
-        )
+        )?;
+        reply.response_output = output;
+        Ok(reply)
     }
 }
 
-/// A Chat body as the Responses request of a ChatGPT sign-in: the system
-/// prompt rides first as a developer message, the model's own
-/// instructions in its place (magpie's `codexBody`).
-fn responses_body(body: &Value, instructions: &str, key: &str) -> Value {
+/// Responses replays the model's original output items in order, including opaque reasoning.
+pub fn responses_body(body: &Value, stream: bool, codex: Option<(&str, &str)>) -> Value {
     let text = |kind: &str, t: &Value| json!({"type":kind,"text":t});
     let mut input = Vec::new();
     for m in body["messages"].as_array().into_iter().flatten() {
+        if let Some(output) = m.as_array() {
+            input.extend_from_slice(output);
+            continue;
+        }
         let role = m["role"].as_str().unwrap_or("");
         match role {
             "tool" => {
@@ -693,10 +714,20 @@ fn responses_body(body: &Value, instructions: &str, key: &str) -> Value {
             }
         }
     }
-    let mut out = json!({"model":body["model"],"instructions":instructions,"input":input,"store":false,"stream":true,
-        "tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":key});
+    let mut out = json!({"model":body["model"],"input":input,"store":false,"stream":stream});
     if let Some(effort) = body["reasoning_effort"].as_str() {
-        out["reasoning"] = json!({"effort":effort,"summary":"auto"});
+        out["reasoning"] = json!({"effort":effort});
+    }
+    if let Some((instructions, key)) = codex {
+        out["instructions"] = json!(instructions);
+        out["prompt_cache_key"] = json!(key);
+        out["tool_choice"] = json!("auto");
+        out["parallel_tool_calls"] = json!(true);
+        if let Some(reasoning) = out.get_mut("reasoning") {
+            reasoning["summary"] = json!("auto");
+        }
+    } else {
+        out["include"] = json!(["reasoning.encrypted_content"]);
     }
     if let Some(tools) = body["tools"].as_array() {
         out["tools"] = tools.iter().map(|t| json!({"type":"function","name":t["function"]["name"],"description":t["function"]["description"],"parameters":t["function"]["parameters"],"strict":false})).collect();
@@ -745,6 +776,7 @@ fn unsupported_response_format(value: &Value) -> bool {
 #[derive(Clone, Debug)]
 pub struct ModelReply {
     message: Value,
+    response_output: Option<Value>,
     tool_calls: Vec<(String, String, String)>,
     refusal: bool,
     finish_reason: Option<String>,
@@ -785,6 +817,7 @@ impl ModelReply {
         }
         Ok(Self {
             message: replay,
+            response_output: None,
             tool_calls: if refusal { vec![] } else { tool_calls },
             refusal,
             finish_reason,
@@ -830,8 +863,8 @@ pub fn analyze_with_model(
 ) -> Result<AnalysisOutput, ApiError> {
     let mut usage = UsageAggregate::default();
     run(request, model, &mut usage, event).map_err(|mut e| {
-        if let Some(partial) = e.partial_usage.take() {
-            usage.record(Some(&partial));
+        if e.partial_usage.is_some() || matches!(e.kind, ApiErrorKind::Disconnected | ApiErrorKind::IncompleteStream) {
+            usage.record(e.partial_usage.as_ref());
         }
         e.usage = Some(usage);
         e
@@ -856,18 +889,30 @@ fn run(
     let (mut used, mut first) = (0usize, true);
     let (mut fallback, mut corrected, mut revised, mut final_only) = (false, false, false, false);
     let (mut seen_calls, mut seen_ids) = (BTreeSet::<String>::new(), BTreeSet::<String>::new());
+    let mut delays = [5, 20, 60].into_iter();
     loop {
         alive()?;
         if final_only {
             body.as_object_mut().unwrap().retain(|k, _| k != "tools" && k != "tool_choice");
         }
-        let text = body.to_string();
         if std::mem::take(&mut first) && request.input_limit.is_some_and(|l| handler.input_chars(&body) > l) {
             return fail(ApiErrorKind::InputLimit);
         }
         event(ApiEvent::Phase("等待首包"));
         let base = if usage.responses == 0 { Some(0) } else { usage.completion_tokens };
-        let reply = match model.complete(&body, &text, deadline, request.cancel, base, event) {
+        let reply = match model.complete(&body, deadline, request.cancel, base, event) {
+            Err(e) if matches!(e.kind, ApiErrorKind::Disconnected | ApiErrorKind::IncompleteStream) => {
+                let Some((wait, seconds)) = request.reconnect.zip(delays.next()) else { return Err(e) };
+                usage.record(e.partial_usage.as_ref());
+                alive()?;
+                event(ApiEvent::Text {
+                    kind: "progress",
+                    text: format!("{e}。将在总时限内等待{seconds}秒后重发本轮，沿用已完成的工具结果。\n"),
+                });
+                event(ApiEvent::Phase("等待网络恢复"));
+                wait(Duration::from_secs(seconds).min(deadline.saturating_duration_since(Instant::now())));
+                continue;
+            }
             Err(e) if e.kind == ApiErrorKind::UnsupportedResponseFormat && !fallback => {
                 fallback = true;
                 body.as_object_mut().unwrap().remove("response_format");
@@ -884,6 +929,7 @@ fn run(
             return fail(ApiErrorKind::Truncated);
         }
         let messages = body["messages"].as_array_mut().unwrap();
+        let history = reply.response_output.as_ref().unwrap_or(&reply.message);
         if reply.tool_calls.is_empty() {
             event(ApiEvent::Phase("校验结果"));
             let rejected = match accept(&reply, request.schema, handler) {
@@ -894,7 +940,7 @@ fn run(
                 Err(e) => e,
             };
             // One correction: the rejected reply and its error go back to the model.
-            let chars = message_input_chars(&reply.message);
+            let chars = message_input_chars(history);
             if revised
                 || rejected.kind == ApiErrorKind::EmptyResponse
                 || limit.is_some_and(|l| chars > l.saturating_sub(used))
@@ -905,7 +951,7 @@ fn run(
             event(ApiEvent::OutputRejected(json!({"response":reply.message,"error":reason})));
             event(ApiEvent::Phase("结果未通过校验，等待模型修正"));
             (revised, final_only, used) = (true, true, used + chars);
-            messages.push(reply.message.clone());
+            messages.push(history.clone());
             messages.push(json!({"role":"user","content":format!("The result above was rejected and nothing was applied: {reason}. Return the complete corrected final JSON that satisfies the schema and every rule of the task. No further tools are available; do not invent evidence.")}));
             continue;
         }
@@ -914,7 +960,7 @@ fn run(
         if final_only || reply.tool_calls.iter().any(|(id, ..)| !seen_ids.insert(id.clone())) {
             return fail(ApiErrorKind::NoProgress);
         }
-        let chars = message_input_chars(&reply.message);
+        let chars = message_input_chars(history);
         if limit.is_some_and(|l| chars > l.saturating_sub(used)) {
             let reason = "The latest tool proposal exceeded the shared continuation budget. No tools in that reply were executed, and that oversized reply was not added to the conversation.";
             event(ApiEvent::ToolRejected(json!({"response":reply.message,"error":reason,"final_only":true})));
@@ -923,7 +969,7 @@ fn run(
             continue;
         }
         used += chars;
-        messages.push(reply.message.clone());
+        messages.push(history.clone());
         let calls = match check_batch(&reply.tool_calls, request.tools, &seen_calls, handler) {
             Ok(calls) => calls,
             Err(e) if e.kind == ToolFailureKind::Failed => return fail(ApiErrorKind::ToolFailed),

@@ -25,6 +25,12 @@ const STEPS: &[&str] = &[
     "DROP TABLE IF EXISTS handling_projects;
      DROP TABLE IF EXISTS handling_proposals;
      DROP TABLE IF EXISTS handling_context_audit;",
+    include_str!("sql/history.sql"),
+    "INSERT INTO schedules(id,title,frequency,time,enabled,report_period,created,updated,active_from,last_generated_on)
+     SELECT 'legacy','早报','daily','08:00',1,'1:day',at,at,at,
+            coalesce((SELECT body ->> '$.date' FROM reports WHERE archive=0 AND source_id='legacy'
+                      ORDER BY time DESC,seq DESC LIMIT 1),'')
+     FROM (SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS at);",
 ];
 
 /// Scalar functions the queries rely on. SQLite's `lower()` folds ASCII
@@ -75,6 +81,7 @@ fn functions(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         super::activity::shown,
     )?;
+    conn.create_scalar_function("audit_image", 1, FunctionFlags::SQLITE_UTF8, super::audit::image_sql)?;
     Ok(())
 }
 
@@ -87,6 +94,9 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     for (index, step) in STEPS.iter().enumerate().skip(applied) {
         let tx = conn.transaction()?;
         tx.execute_batch(step)?;
+        if index == 2 {
+            super::audit::migrate(&tx)?;
+        }
         tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         tx.commit()?;
     }

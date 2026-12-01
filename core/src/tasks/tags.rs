@@ -103,7 +103,7 @@ pub fn apply_changes(current: &[Tag], changes: &Value, catalog: &[Group], allow_
         crate::bail!("标签变更超过 40 项，事项未保存");
     }
     let mut seen = BTreeSet::new();
-    let mut result: BTreeSet<Tag> = current.iter().cloned().collect();
+    let mut result = current.to_vec();
     for change in changes {
         let tag = Tag { kind: change.kind, value: change.value };
         if !valid(&tag) || !seen.insert(tag.clone()) {
@@ -111,11 +111,13 @@ pub fn apply_changes(current: &[Tag], changes: &Value, catalog: &[Group], allow_
         }
         match change.action.as_str() {
             "add" if known(catalog, &tag.kind, &tag.value) => {
-                result.insert(tag);
+                if !result.contains(&tag) {
+                    result.push(tag);
+                }
             }
             "add" => crate::bail!("新增标签不在本次可用目录中，请先采用标签建议或重新分析；事项未保存"),
             "remove" if allow_remove => {
-                result.remove(&tag);
+                result.retain(|t| t != &tag);
             }
             "remove" => crate::bail!("新建事项只能添加标签，不能删除已有标签；事项未保存"),
             _ => crate::bail!("标签变更只支持 add/remove；事项未保存"),
@@ -124,15 +126,15 @@ pub fn apply_changes(current: &[Tag], changes: &Value, catalog: &[Group], allow_
     if result.len() > 40 {
         crate::bail!("事项标签超过 40 个，事项未保存");
     }
-    Ok(result.into_iter().collect())
+    Ok(result)
 }
 
 /// Drop tags outside the catalog unless the task already had them.
 pub fn sanitize(t: &mut Task, old: Option<&Task>, catalog: &[Group]) {
     t.tags.retain(valid);
     t.tags.retain(|tag| known(catalog, &tag.kind, &tag.value) || old.is_some_and(|o| o.tags.contains(tag)));
-    t.tags.sort();
-    t.tags.dedup();
+    let mut seen = BTreeSet::new();
+    t.tags.retain(|tag| seen.insert(tag.clone()));
 }
 
 /// Catalog tags, with the priority raised as the deadline nears: within 2 h

@@ -1,3 +1,14 @@
+function periodFields(period, manual) {
+  const [amount, unit] = period.split(':');
+  return `<div class="form-group"><label for="r-window">统计时段</label><div class="row">
+    <select id="r-window"><option value="rolling">最近</option><option value="previous" ${amount === 'previous' ? 'selected' : ''}>上一个自然周期</option>${manual ? '<option value="dates">指定日期</option>' : ''}</select>
+    <input id="r-count" type="number" min="1" max="3650" value="${amount === 'previous' ? 1 : esc(amount)}" ${amount === 'previous' ? 'hidden' : ''} aria-label="周期数">
+    <select id="r-unit" aria-label="统计单位">${Object.entries({day:'天',week:'周',month:'月',year:'年'}).map(([k,v]) => `<option value="${k}" ${k === unit ? 'selected' : ''}>${v}</option>`).join('')}</select>
+  </div></div>${manual ? '<div id="r-dates" class="row" hidden><label>从 <input id="r-from" type="date" aria-label="统计开始日期"></label><label>至 <input id="r-to" type="date" aria-label="统计结束日期"></label></div>' : ''}`;
+}
+function readPeriod() {
+  return ($('#r-window').value === 'previous' ? 'previous' : $('#r-count').value) + ':' + $('#r-unit').value;
+}
 let modalSchedule = null;
 const scheduleSaving = new Set(),
   scheduleSaveErrors = new Map();
@@ -24,7 +35,7 @@ async function toggleSchedule(id) {
 const weekdayNames = ['一', '二', '三', '四', '五', '六', '日'];
 function scheduleLabel(s) {
   return (
-    (s.frequency === 'daily' ? '每日' : '每周' + (s.weekdays || []).map((d) => weekdayNames[d - 1]).join('、')) +
+    (s.frequency === 'monthly' ? '每月' + s.month_day + '日' : s.frequency === 'daily' ? '每日' : '每周' + (s.weekdays || []).map((d) => weekdayNames[d - 1]).join('、')) +
     ' · ' +
     s.time
   );
@@ -33,7 +44,7 @@ function renderSchedules() {
   const schedules = state.schedules || [];
   setHtml(
     '#view',
-    `<div class="page schedule-page">${reviewTabs()}<div class="schedule-intro">定时生成事项${help('应用运行时生效；重新打开只补当天已到点的事项，不补往日。')}</div>${schedules.length ? schedules.map((s) => `<article class="schedule-card ${s.enabled ? '' : 'paused'}"><div class="schedule-heading"><h2>${esc(s.title)}</h2><button class="mini-switch schedule-switch ${s.enabled ? 'on' : ''}" role="switch" aria-label="${esc(s.title)}：${s.enabled ? '暂停' : '启用'}定时生成" aria-checked="${!!s.enabled}" aria-busy="${scheduleSaving.has(s.id)}" title="${scheduleSaving.has(s.id) ? '正在保存…' : s.enabled ? '已启用，点击暂停' : '已暂停，点击启用'}" data-schedule-toggle="${s.id}" ${scheduleSaving.has(s.id) ? 'disabled' : ''}><i></i></button></div><div class="schedule-timing">${esc(scheduleLabel(s))} </div>${s.description ? `<div class="description">${esc(s.description)}</div>` : ''}<div class="row">${extraTagBadges(s)}</div><div class="helper" style="margin-top:10px">${s.enabled ? (s.next_at ? '下次生成 ' + esc(date(s.next_at)) : '等待下次生成时间') : '暂停期间不生成事项'}${s.last_generated_on ? ' · 上次生成 ' + esc(s.last_generated_on) : ''}</div><div class="schedule-actions"><button data-schedule-edit="${s.id}">编辑</button><button class="quiet" data-schedule-remove="${s.id}">删除</button></div>${scheduleSaveErrors.has(s.id) ? `<p class="schedule-save-error error-box" role="alert">${esc(scheduleSaveErrors.get(s.id))}<button class="quiet" data-schedule-toggle="${s.id}">重试</button></p>` : ''}</article>`).join('') : empty('暂无定时事项', '自己填写规则，或输入“每个工作日 9:00 整理本周计划”。', '<button class="primary" data-action="new-schedule">新建定时事项</button>')}</div>`,
+    `<div class="page schedule-page">${reviewTabs()}<div class="schedule-intro">定时生成${help('应用运行时生效；重新打开只补当天已到点的事项，不补往日。')}</div>${schedules.length ? schedules.map((s) => `<article class="schedule-card ${s.enabled ? '' : 'paused'}"><div class="schedule-heading"><h2>${esc(s.title)}</h2><button class="mini-switch schedule-switch ${s.enabled ? 'on' : ''}" role="switch" aria-label="${esc(s.title)}：${s.enabled ? '暂停' : '启用'}定时生成" aria-checked="${!!s.enabled}" aria-busy="${scheduleSaving.has(s.id)}" title="${scheduleSaving.has(s.id) ? '正在保存…' : s.enabled ? '已启用，点击暂停' : '已暂停，点击启用'}" data-schedule-toggle="${s.id}" ${scheduleSaving.has(s.id) ? 'disabled' : ''}><i></i></button></div><div class="schedule-timing">${s.report_period ? '生成报表 · ' : '生成事项 · '}${esc(scheduleLabel(s))} </div>${s.description ? `<div class="description">${esc(s.description)}</div>` : ''}<div class="row">${extraTagBadges(s)}</div><div class="helper" style="margin-top:10px">${s.enabled ? (s.next_at ? '下次生成 ' + esc(date(s.next_at)) : '等待下次生成时间') : '暂停期间不生成事项'}${s.last_generated_on ? ' · 上次生成 ' + esc(s.last_generated_on) : ''}</div><div class="schedule-actions"><button data-schedule-edit="${s.id}">编辑</button><button class="quiet" data-schedule-remove="${s.id}">删除</button></div>${scheduleSaveErrors.has(s.id) ? `<p class="schedule-save-error error-box" role="alert">${esc(scheduleSaveErrors.get(s.id))}<button class="quiet" data-schedule-toggle="${s.id}">重试</button></p>` : ''}</article>`).join('') : empty('暂无定时事项', '自己填写规则，或输入“每个工作日 9:00 整理本周计划”。', '<button class="primary" data-action="new-schedule">新建定时事项</button>')}</div>`,
   );
 }
 function scheduleForm(
@@ -41,6 +52,8 @@ function scheduleForm(
     title: '',
     description: '',
     frequency: 'daily',
+    month_day: 1,
+    report_period: '',
     weekdays: [1],
     time: '09:00',
     tags: [],
@@ -50,7 +63,18 @@ function scheduleForm(
 ) {
   modalSchedule = structuredClone(s);
   setModal(
-    `<div class="schedule-form"><h2>${s.id ? '编辑定时事项' : '新建定时事项'}</h2><div class="subtitle">到点生成一条待处理事项。</div><div class="schedule-natural"><label for="schedule-natural">一句话填写</label><textarea id="schedule-natural" maxlength="6000" placeholder="例如：每个工作日早上9点整理本周计划；或每周五下午3点准备发布">${esc(natural)}</textarea><button data-action="format-schedule">用一句话填写表单</button><div class="helper">由所选 AI 接入整理，填好后可修改并保存。</div></div><div class="form-group"><label for="s-title">事项标题</label><input id="s-title" maxlength="200" value="${esc(s.title)}" placeholder="例如：整理本周计划"></div><div class="cols"><div class="form-group"><label for="s-frequency">重复频率</label><select id="s-frequency"><option value="daily" ${s.frequency === 'daily' ? 'selected' : ''}>每日</option><option value="weekly" ${s.frequency === 'weekly' ? 'selected' : ''}>每周</option></select></div><div class="form-group"><label for="s-time">生成时间</label><input id="s-time" type="time" value="${esc(s.time)}"></div></div><div class="form-group" id="s-weekday-group" ${s.frequency === 'weekly' ? '' : 'hidden'}><label>重复星期（可多选）</label><div class="weekdays">${weekdayNames.map((d, i) => `<label><input type="checkbox" name="s-weekday" value="${i + 1}" ${(s.weekdays || []).includes(i + 1) ? 'checked' : ''}>周${d}</label>`).join('')}</div></div><div class="form-group"><label for="s-description">事项描述（可选）</label><textarea id="s-description" maxlength="6000" rows="3">${esc(s.description)}</textarea></div>${taskTagEditor(s)}<label class="check"><input id="s-enabled" type="checkbox" ${s.enabled ? 'checked' : ''}>启用此定时事项</label><div class="helper">新建、修改时间或重新启用后，从下一个到点时间开始；同一规则每天最多生成一次。编辑或删除规则不会改动已生成事项。</div><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button class="primary" data-action="save-schedule">保存定时事项</button></div></div>`,
+    `<div class="schedule-form"><h2>${s.id ? '编辑定时事项' : '新建定时事项'}</h2>
+      <div class="row compact-fields">
+        <div class="form-group"><label for="s-kind">生成内容</label><select id="s-kind"><option value="task">事项</option><option value="report" ${s.report_period ? 'selected' : ''}>报表</option></select></div>
+        <div id="s-report" ${s.report_period ? '' : 'hidden'}>${periodFields(s.report_period ? s.report_period : '1:day', false)}</div>
+      </div><div class="schedule-natural"><label for="schedule-natural">一句话填写</label><textarea id="schedule-natural" maxlength="6000" placeholder="例如：每个工作日早上9点整理本周计划；或每周五下午3点准备发布">${esc(natural)}</textarea><button data-action="format-schedule">用一句话填写表单</button><div class="helper">由所选 AI 接入整理，填好后可修改并保存。</div></div><div class="form-group"><label for="s-title">名称</label><input id="s-title" maxlength="200" value="${esc(s.title)}" placeholder="例如：整理本周计划"></div>
+      <div class="row compact-fields">
+        <div class="form-group"><label for="s-frequency">重复频率</label><div class="row">
+          <select id="s-frequency"><option value="daily" ${s.frequency === 'daily' ? 'selected' : ''}>每日</option><option value="weekly" ${s.frequency === 'weekly' ? 'selected' : ''}>每周</option><option value="monthly" ${s.frequency === 'monthly' ? 'selected' : ''}>每月</option></select>
+          <span id="s-month-group" class="row" ${s.frequency === 'monthly' ? '' : 'hidden'}><input id="s-month" type="number" min="1" max="31" aria-label="每月日期" value="${esc(s.month_day)}">日${help('当月没有这个日期时，在该月最后一天生成。')}</span>
+        </div></div>
+        <div class="form-group"><label for="s-time">生成时间</label><input id="s-time" type="time" value="${esc(s.time)}"></div>
+      </div><div class="form-group" id="s-weekday-group" ${s.frequency === 'weekly' ? '' : 'hidden'}><label>重复星期（可多选）</label><div class="weekdays">${weekdayNames.map((d, i) => `<label><input type="checkbox" name="s-weekday" value="${i + 1}" ${(s.weekdays || []).includes(i + 1) ? 'checked' : ''}>周${d}</label>`).join('')}</div></div><div id="s-task" ${s.report_period ? 'hidden' : ''}><div class="form-group"><label for="s-description">事项描述（可选）</label><textarea id="s-description" maxlength="6000" rows="3">${esc(s.description)}</textarea></div>${taskTagEditor(s)}</div><label class="check"><input id="s-enabled" type="checkbox" ${s.enabled ? 'checked' : ''}>启用此定时事项</label><div class="helper">新建、修改时间或重新启用后，从下一个到点时间开始；同一规则每天最多生成一次。编辑或删除规则不会改动已生成事项。</div><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button class="primary" data-action="save-schedule">保存定时事项</button></div></div>`,
   );
   $('#s-title').focus();
 }
@@ -60,6 +84,8 @@ function readScheduleForm() {
     title: $('#s-title').value,
     description: $('#s-description').value,
     frequency: $('#s-frequency').value,
+    month_day: Number($('#s-month').value),
+    report_period: $('#s-kind').value === 'report' ? readPeriod() : '',
     weekdays:
       $('#s-frequency').value === 'weekly'
         ? [...document.querySelectorAll('[name="s-weekday"]:checked')].map((el) => Number(el.value))
@@ -70,6 +96,16 @@ function readScheduleForm() {
   };
 }
 document.addEventListener('change', (e) => {
+  if (e.target.id === 's-kind') {
+    $('#s-report').hidden = e.target.value !== 'report';
+    $('#s-task').hidden = e.target.value === 'report';
+  }
+  if (e.target.id === 'r-window') {
+    $('#r-count').hidden = e.target.value !== 'rolling';
+    $('#r-unit').hidden = e.target.value === 'dates';
+    if ($('#r-dates')) $('#r-dates').hidden = e.target.value !== 'dates';
+  }
+  if (e.target.id === 's-frequency') $('#s-month-group').hidden = e.target.value !== 'monthly';
   if (e.target.id === 's-frequency') $('#s-weekday-group').hidden = e.target.value !== 'weekly';
 });
 function newModal(text = '', sources = []) {

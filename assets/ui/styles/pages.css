@@ -182,9 +182,42 @@
 .inbox-row:focus-within .inbox-actions {
   opacity: 1;
 }
+.dialog .compact-fields {
+  column-gap: var(--sp-4);
+}
+.compact-fields :is(input, select) {
+  width: auto;
+  max-width: 100%;
+}
+.compact-fields input[type='date'] {
+  width: 9em;
+}
+#report-search label,
+#r-dates label {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+}
+#report-search {
+  margin-bottom: var(--sp-3);
+}
+#report-search input[type='search'] {
+  flex: 1 1 8em;
+  max-width: 18em;
+}
+#report-search select {
+  width: 9em;
+}
 .report-card {
   overflow: hidden;
   margin-bottom: 10px;
+}
+.report-card > [data-report-remove] {
+  float: right;
+  margin: var(--sp-2) var(--sp-3) 0 var(--sp-2);
 }
 .report-card header {
   border-bottom: 1px solid var(--border);

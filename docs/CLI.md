@@ -77,6 +77,12 @@ Get-Content -Raw -Encoding utf8 task.json | .\shishi.exe call edit --input -
 
 Windows PowerShell 5.1 的管道编码需先设置 `$OutputEncoding = [Text.UTF8Encoding]::new($false)`；直接使用 `--input task.json` 不受管道编码影响。
 
+生成报表使用`call report`，例如传入`{"label":"项目月报","period":"previous:month"}`。最近周期可用`"2:week"`，指定日期可传`from`和`to`，均为上海日期，含结束当天。定时事项的`report_period`使用相同周期，月频率使用`frequency:"monthly"`及`month_day`。
+
+删除单份报表使用`call report_delete`，传入`{"id":"报表编号"}`。关联事项和定时规则会保留。
+
+事项编辑可在`task`旁传`changes`。例如`{"task":{"id":"事项ID","updated":123},"changes":[{"field":"evidence.direct","op":"add","value":["消息ID"]}]}`。编号列表和标签支持`set/add/remove`。正文`description`支持覆盖与末尾追加，删除时用`at`指定从零起算的字符位置，`value`为待删除的原文。
+
 修改已有事项必须传入原 `id` 和刚读到的整数 `updated`，并包含需要修改的字段；其余字段沿用原值。事项已变化时提交失败，应重新读取并合并意图。记忆保存使用 `memory_read` 返回的 `revision` 作为整数 `expected`。两类记忆均使用 `expected`、`text`，`kind` 分别为 `temporary` 或 `archived`；临时记忆最多 2000、归档记忆最多 4000 个 Unicode 字符，空字符串表示清空。读取与保存都使用完整文本。版本冲突或保存失败不会覆盖当前记忆。
 
 参数、结果和权限与页面业务一致。AI 或外部工具操作仍可能访问网络或执行较长时间；普通本地编辑不需要模型。

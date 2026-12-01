@@ -21,7 +21,7 @@ function editConnection(c, isNew = false) {
     .map(([k, v]) => `<option value="${k}" ${k === c.driver ? 'selected' : ''}>${v}</option>`)
     .join(
       '',
-    )}</select></label></div><div data-ai-local><label>程序路径</label><div class="field-row"><input data-ai-path value="${esc(c.executable || '')}" spellcheck="false"><button type="button" data-ai-detect>自动检测</button><button type="button" data-ai-pick>选择文件</button></div><div class="connection-detection"><label>检测结果</label><select data-ai-candidates aria-label="检测结果" hidden></select></div></div><div data-ai-api class="connection-fields"><label>API 地址<input data-ai-base value="${esc(c.base_url || '')}" placeholder="https://api.example.com/v1" spellcheck="false"></label><label>API 密钥<input data-ai-key type="password" autocomplete="new-password" placeholder="${isNew ? '输入密钥' : '留空保持原密钥'}"></label><details class="connection-advanced"><summary>高级选项</summary><label class="check"><input type="checkbox" data-ai-stream ${c.stream !== false ? 'checked' : ''}>流式响应</label><p class="helper">持续显示供应商公开的响应和思考内容；接入不支持时可关闭。</p><label>密钥环境变量<input data-ai-key-env maxlength="64" value="${esc(c.key_env || '')}"></label><label class="check"><input type="checkbox" data-ai-key-clear>清除已存密钥</label></details></div><div class="catalog-heading"><b>模型</b><button type="button" data-ai-models>刷新模型</button></div><div class="connection-model-toolbar"><input type="search" data-ai-model-search aria-label="搜索模型" placeholder="搜索模型、编号或供应商"><div id="connection-model-controls"></div></div><div id="connection-models"></div><div class="field-row connection-model-add"><input data-ai-model-id maxlength="300" placeholder="模型编号" aria-label="模型编号"><button type="button" data-ai-model-add>添加模型</button></div><p id="connection-status" role="status"></p><div id="connection-workspace-plugin" hidden><p class="helper" data-workspace-plugin-status></p><button type="button" data-workspace-plugin-install>安装 SS 会话插件</button></div><div id="connection-setup" hidden><p class="helper">DSH 内置 ACP 环境尚未初始化，可在确认后自动配置，无需安装第三方插件。</p><button type="button" data-ai-initialize>初始化 ACP 环境</button></div><div class="editor-actions"><button type="button" data-ai-cancel>取消</button><button type="button" class="primary" data-ai-save>保存</button></div></form>`;
+    )}</select></label></div><div data-ai-local><label>程序路径</label><div class="field-row"><input data-ai-path value="${esc(c.executable || '')}" spellcheck="false"><button type="button" data-ai-detect>自动检测</button><button type="button" data-ai-pick>选择文件</button></div><div class="connection-detection"><label>检测结果</label><select data-ai-candidates aria-label="检测结果" hidden></select></div></div><div data-ai-api class="connection-fields"><label>API 地址<input data-ai-base value="${esc(c.base_url || '')}" placeholder="https://api.example.com/v1" spellcheck="false"></label><label>API 密钥<input data-ai-key type="password" autocomplete="new-password" placeholder="${isNew ? '输入密钥' : '留空保持原密钥'}"></label><label>协议<select data-ai-protocol><option value="chat">Chat Completions</option><option value="responses" ${c.responses ? 'selected' : ''}>Responses</option></select></label><details class="connection-advanced"><summary>高级选项</summary><label class="check"><input type="checkbox" data-ai-stream ${c.stream !== false ? 'checked' : ''}>流式响应</label><p class="helper">持续显示供应商公开的响应和思考内容；接入不支持时可关闭。</p><label>密钥环境变量<input data-ai-key-env maxlength="64" value="${esc(c.key_env || '')}"></label><label class="check"><input type="checkbox" data-ai-key-clear>清除已存密钥</label></details></div><div class="catalog-heading"><b>模型</b><button type="button" data-ai-models>刷新模型</button></div><div class="connection-model-toolbar"><input type="search" data-ai-model-search aria-label="搜索模型" placeholder="搜索模型、编号或供应商"><div id="connection-model-controls"></div></div><div id="connection-models"></div><div class="field-row connection-model-add"><input data-ai-model-id maxlength="300" placeholder="模型编号" aria-label="模型编号"><button type="button" data-ai-model-add>添加模型</button></div><p id="connection-status" role="status"></p><div id="connection-workspace-plugin" hidden><p class="helper" data-workspace-plugin-status></p><button type="button" data-workspace-plugin-install>安装 SS 会话插件</button></div><div id="connection-setup" hidden><p class="helper">DSH 内置 ACP 环境尚未初始化，可在确认后自动配置，无需安装第三方插件。</p><button type="button" data-ai-initialize>初始化 ACP 环境</button></div><div class="editor-actions"><button type="button" data-ai-cancel>取消</button><button type="button" class="primary" data-ai-save>保存</button></div></form>`;
   connectionTypeChanged(false);
   renderConnectionModels();
   connectionEditor.baseline = connectionValue();
@@ -91,6 +91,7 @@ function connectionDraft() {
     driver: value('driver'),
     executable: value('path'),
     base_url: value('base'),
+    responses: value('driver') === 'api' && value('protocol') === 'responses',
     key_env: value('key-env') || null,
     stream: f.querySelector('[data-ai-stream]').checked,
     models: connectionEditor.models,
@@ -391,32 +392,29 @@ async function discoverConnectionModels() {
     const data = await rpc('models', { connection, key: $('[data-ai-key]').value });
     if (!request.unchanged()) return;
     const rows = Array.isArray(data?.models) ? data.models : [];
-    editor.models = [
-      ...new Map(
-        rows
-          .filter((v) => v && typeof v.model === 'string' && v.model.trim())
-          .map((v) => [
-            v.model,
-            {
-              model: v.model,
-              provider: typeof v.provider === 'string' ? v.provider : undefined,
-              reasoningEffortSupport: v.reasoningEffortSupport,
-              providerName: typeof v.providerName === 'string' ? v.providerName : undefined,
-              displayName: typeof v.displayName === 'string' ? v.displayName : v.model,
-              supportedReasoningEfforts: Array.isArray(v.supportedReasoningEfforts)
-                ? v.supportedReasoningEfforts
-                    .filter((e) => typeof e?.reasoningEffort === 'string')
-                    .map((e) => ({ reasoningEffort: e.reasoningEffort }))
-                : [],
-            },
-          ]),
-      ).values(),
-    ];
-    editor.catalog = editor.models;
+    const catalog = new Map(
+      rows
+        .filter((v) => v && typeof v.model === 'string' && v.model.trim())
+        .map((v) => [
+          v.model,
+          {
+            model: v.model,
+            provider: typeof v.provider === 'string' ? v.provider : undefined,
+            reasoningEffortSupport: v.reasoningEffortSupport,
+            providerName: typeof v.providerName === 'string' ? v.providerName : undefined,
+            displayName: typeof v.displayName === 'string' ? v.displayName : v.model,
+            supportedReasoningEfforts: Array.isArray(v.supportedReasoningEfforts)
+              ? v.supportedReasoningEfforts
+                  .filter((e) => typeof e?.reasoningEffort === 'string')
+                  .map((e) => ({ reasoningEffort: e.reasoningEffort }))
+              : [],
+          },
+        ]),
+    );
+    editor.catalog = [...catalog.values()];
+    editor.models = editor.models.map((m) => catalog.get(m.model) ?? m);
     renderConnectionModels();
-    $('#connection-status').textContent = editor.models.length
-      ? `已读取 ${editor.models.length} 个模型`
-      : '未检测到模型，请手动添加后保存。';
+    $('#connection-status').textContent = catalog.size ? `已读取 ${catalog.size} 个模型` : '未检测到模型，可手动添加。';
     editor.discoveredValue = connectionValue();
     return true;
   } catch (error) {

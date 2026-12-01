@@ -13,12 +13,13 @@ use crate::{bail, Config, Ctx, Error, Result};
 pub const METHODS: &[&str] = &["config", "settings_patch"];
 
 /// Fields the page may patch; everything else has its own method.
-const PATCHABLE: [&str; 19] = [
+const PATCHABLE: [&str; 20] = [
     "auto_update",
     "ai_timeout_seconds",
     "retain_ai_traces",
     "model_profiles",
     "message_retention_days",
+    "result_retention_days",
     "analysis_workdir",
     "interval_minutes",
     "analysis_interval_minutes",
@@ -117,6 +118,7 @@ pub fn check(c: &Config, budget: Result<Option<usize>>) -> Result<()> {
     within(c.analysis_interval_minutes, 1..=1440, "AI 分析间隔应为1–1440分钟")?;
     within(c.analysis_lookback_hours, 1..=87600, "待分析消息时间范围应为1–87600小时")?;
     budget?;
+    within(c.result_retention_days.into(), 1..=3650, "事项历史与结果保留期限应为1–3650天")?;
     within(c.message_retention_days.into(), 1..=3650, "消息保留期限应为1–3650天")?;
     WorkSchedule::parse(&c.work_start, &c.work_end).map_err(|e| Error(format!("上下班时间无效：{e}")))?;
     within(c.interval_minutes, 1..=120, "扫描间隔应在 1–120 分钟之间")?;

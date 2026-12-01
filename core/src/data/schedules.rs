@@ -63,6 +63,7 @@ pub fn edit(conn: &Connection, v: &Value) -> Result<Value> {
         schedule.updated = at.max(old.updated + 1);
         schedule.last_generated_on = old.last_generated_on.clone();
         schedule.active_from = if schedule.frequency != old.frequency
+            || schedule.month_day != old.month_day
             || schedule.weekdays != old.weekdays
             || schedule.time != old.time
             || (schedule.enabled && !old.enabled)
@@ -106,6 +107,25 @@ pub fn generate(conn: &Connection, at: i64) -> Result<usize> {
         let Some(due) = due_today(&s, at) else { continue };
         s.last_generated_on = day.clone();
         save(conn, &s)?;
+        if !s.report_period.is_empty() {
+            let (since, until) = crate::tasks::schedule::report_range(&s.report_period, due)?;
+            super::archive::put_job(
+                conn,
+                &crate::archive::ReportJob {
+                    id: model::new_id(),
+                    business_day: day.clone(),
+                    created: at,
+                    source_id: s.id,
+                    label: s.title,
+                    since,
+                    until,
+                    status: "queued".into(),
+                    ..Default::default()
+                },
+            )?;
+            count += 1;
+            continue;
+        }
         if conn
             .prepare_cached("SELECT 1 FROM tasks WHERE schedule_id = ?1 AND scheduled_for = ?2")?
             .exists(params![s.id, day])?

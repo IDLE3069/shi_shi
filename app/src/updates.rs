@@ -15,8 +15,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const BASE: &str = "https://github.com/IDLE3069/shi_shi/releases/download/";
-const LATEST: &str = "https://api.github.com/repos/IDLE3069/shi_shi/releases/latest";
+const BASE: &str = concat!("https://github.com/", env!("SHISHI_UPDATE_REPOSITORY"), "/releases/download/");
+const LATEST: &str = concat!("https://api.github.com/repos/", env!("SHISHI_UPDATE_REPOSITORY"), "/releases/latest");
 const MAX_SIZE: u64 = 64 * 1024 * 1024;
 /// How late a wake may observe a boundary and still act on it.
 const CLOCK_GAP_MS: i64 = 10_000;

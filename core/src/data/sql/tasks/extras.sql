@@ -8,5 +8,5 @@ SELECT j.value AS id,
         WHERE a.task_id = j.value AND substr(a.kind, 1, 14) <> 'archive_memory') AS change_count,
     EXISTS (SELECT 1 FROM tool_call_tasks c WHERE c.task_id = j.value) AS has_tool_calls,
     (SELECT json_group_array(json_object('kind', kind, 'value', value))
-        FROM (SELECT kind, value FROM task_tags WHERE task_id = j.value ORDER BY kind, value)) AS tags
+        FROM (SELECT kind, value FROM task_tags WHERE task_id = j.value ORDER BY position, kind, value)) AS tags
 FROM json_each(?1) j

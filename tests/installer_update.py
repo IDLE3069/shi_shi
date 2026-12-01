@@ -151,8 +151,11 @@ def force_exit(setup, work):
 def handoff(setup, previous, work):
     root = work / "automatic update"
     assert install(previous, root) == 0
+    previous_version = (root / "install-info.txt").read_text().splitlines()[0].removeprefix("Shishi ")
+    assert cli(root, "call", "state", data={})["version"] == previous_version
     saved = seed(root)
     expected = (work / "active install/install-info.txt").read_text().splitlines()[0].removeprefix("Shishi ")
+    assert previous_version != expected
     wrapper = work / "test-update.exe"
     source = work / "test-update.nsi"
     # The real helper launches silently without /TEST. This test-only wrapper
@@ -172,21 +175,18 @@ SectionEnd
     cache = root / "data/updates"
     cache.mkdir(exist_ok=True)
     shutil.copyfile(wrapper, cache / f"Shishi-Setup-{expected}-{digest[:12]}.exe")
+    repository = os.environ.get("SHISHI_UPDATE_REPOSITORY", "IDLE3069/shi_shi")
     package = {"version": expected, "tag": f"v{expected}", "size": len(raw), "digest": digest,
                "published": int(time.time() * 1000) + 60_000,
-               "url": f"https://github.com/IDLE3069/shi_shi/releases/download/v{expected}/Shishi-Setup-{expected}.exe"}
+               "url": f"https://github.com/{repository}/releases/download/v{expected}/Shishi-Setup-{expected}.exe"}
     (cache / "ready.json").write_text(json.dumps(package), encoding="utf-8")
     parent = start(root)
     worker = start(root, worker=True)
     assert cli(root, "call", "update_install", data={}) is True
     parent.wait(45)
-    wait_for(lambda: (root / "install-info.txt").read_text().splitlines()[0] == "Shishi " + expected
-             and route_pid(root) not in [None, parent.pid], 120)
+    wait_for(lambda: not (cache / "ready.json").exists() and route_pid(root) not in [None, parent.pid], 120)
     worker.wait(10)
-    wait_for(lambda: route_pid(root) not in [None, parent.pid])
-    route = json.loads((root / "data/local-service.json").read_text())
-    assert route["pid"] != parent.pid
-    assert not (cache / "ready.json").exists(), "successful update must clear its ready marker"
+    assert (root / "install-info.txt").read_text().splitlines()[0] == "Shishi " + expected
     assert cli(root, "backend", "status")["gui"] is False, "background update must restart in the background"
     assert cli(root, "call", "state", data={})["version"] == expected
     assert tasks(root) == saved

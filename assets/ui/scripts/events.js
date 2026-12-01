@@ -29,6 +29,10 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (!b.closest('#backlog-panel') && b.dataset.action !== 'backlog') closeBacklog();
+    if (b.dataset.reportRemove) {
+      setModal(`<h2>删除报表</h2><p>${esc(b.getAttribute('aria-label'))}？</p><p class="helper">删除后无法恢复。事项和定时规则会保留。</p><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button data-action="delete-report" data-id="${esc(b.dataset.reportRemove)}">确认删除</button></div>`);
+      return;
+    }
     if (b.dataset.scheduleEdit) {
       scheduleForm(state.schedules.find((s) => s.id === b.dataset.scheduleEdit));
       return;
@@ -329,6 +333,35 @@ document.addEventListener('click', async (e) => {
         closeBacklog();
         await refreshState(true);
         toast(`已跳过 ${result.skipped_count} 条，原始消息仍保留`);
+        break;
+      }
+      case 'new-report':
+        setModal(`<h2>生成报表</h2><div class="row compact-fields"><div class="form-group"><label for="r-label">报表名称</label><input id="r-label" maxlength="200" value="事项报表"></div>${periodFields('1:week', true)}</div><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button class="primary" data-action="generate-report">生成</button></div>`);
+        break;
+      case 'delete-report':
+        await modalRequest(b, 'report_delete', { id: b.dataset.id }, async () => {
+          closeModal();
+          await refreshState(true);
+          toast('报表已删除');
+        });
+        break;
+      case 'generate-report': {
+        const period = $('#r-window').value === 'dates' ? {from:$('#r-from').value, to:$('#r-to').value} : {period:readPeriod()};
+        b.disabled = true;
+        try {
+          const result = await rpc('report', {label:$('#r-label').value,...period});
+          closeModal();
+          await refreshState(true);
+          toast(result.summary_status === 'done' ? '报表已生成' : result.summary_error);
+        } finally { b.disabled = false; }
+        break;
+      }
+      case 'report-prev':
+      case 'report-next': {
+        const step = action === 'report-next' ? 30 : -30;
+        if (page === 'archives') archiveOffset += step;
+        else reportFilter.offset += step;
+        await refreshState(true);
         break;
       }
       case 'refresh-messages':

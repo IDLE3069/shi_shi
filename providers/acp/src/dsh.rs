@@ -18,8 +18,8 @@ use yaml_serde::{Mapping, Value};
 
 pub const RESTRICTED_PATCH: &str = include_str!("../assets/restricted-analysis.patch.yml");
 
-/// Every row allowed to stay active, from the verified 0.2.1-rc.2 and 0.2.2-rc.1
-/// compositions. Any other active row fails closed, whatever the version.
+/// Rows allowed to stay active in the restricted Windows desktop ACP profile.
+/// Check the effective composition independently of the reported version.
 const ALLOWED_ACTIVE: &str = "timer llm deepseek-llm-api-extensions session session-log-deepseek typert typert-loader
     typert-gateway remote-access session-title agent plugin-package-inventory-deepseek agent-default-model jobs
     llm-retry authorization deepseek-account credentials llm-pi-ai session-persistence-jsonl attachment-local

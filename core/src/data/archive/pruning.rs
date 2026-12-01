@@ -11,8 +11,6 @@ use crate::archive::ARCHIVE_CURSOR;
 use crate::data::{kv, retention, rows};
 use crate::{time, Result};
 
-pub(crate) const HISTORY_DAYS: i64 = 90;
-
 /// Audit rows something still cites: rule evidence (live and in archive
 /// groups) and prompt review evidence.
 fn protected_audit(conn: &Connection) -> Result<BTreeSet<i64>> {
@@ -33,9 +31,39 @@ fn protected_audit(conn: &Connection) -> Result<BTreeSet<i64>> {
 /// Remove expired audit rows and archived tasks, then old archive history.
 /// Never removes audit rows the archive has not processed, nor the newest
 /// row (its seq would otherwise be reused and slip past the cursors).
-pub(crate) fn prune(conn: &Connection, days: u32, at: i64) -> Result<bool> {
-    let cutoff = at - i64::from(days) * time::DAY;
+pub(crate) fn prune(conn: &Connection, days: u32, results: u32, at: i64) -> Result<bool> {
+    let detail = at - i64::from(days) * time::DAY;
+    let cutoff = at - i64::from(results) * time::DAY;
     let protected = protected_audit(conn)?;
+    let cursor = kv::get_i64(conn, ARCHIVE_CURSOR)?;
+    let compact: Vec<i64> = rows::column(
+        conn,
+        "SELECT seq FROM task_audit WHERE time<?1 AND time>=?2 AND seq<=?3
+         AND EXISTS(SELECT 1 FROM audit_refs r WHERE r.seq=task_audit.seq) ORDER BY seq",
+        params![detail, cutoff, cursor],
+    )?;
+    let mut compacted = false;
+    for seq in compact {
+        if !protected.contains(&seq) {
+            crate::data::audit::compact(conn, seq)?;
+            compacted = true;
+        }
+    }
+    conn.execute(
+        "UPDATE tool_calls SET arguments='{}',stdout=NULL,stderr=NULL WHERE finished>0 AND finished<?1
+        AND (arguments<>'{}' OR stdout IS NOT NULL OR stderr IS NOT NULL)",
+        [detail],
+    )?;
+    conn.execute("UPDATE tool_runs SET tools='[]',answer=NULL WHERE finished>0 AND finished<?1 AND (tools<>'[]' OR answer IS NOT NULL)",[detail])?;
+    for table in ["tool_call_tasks", "tool_calls"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE run_id IN (SELECT id FROM tool_runs WHERE finished>0 AND finished<?1)"),
+            [cutoff],
+        )?;
+    }
+    conn.execute("DELETE FROM tool_runs WHERE finished>0 AND finished<?1", [cutoff])?;
+    conn.execute("DELETE FROM activity WHERE time < CASE WHEN kind IN ('archive_result','archive_failed','handling_round','ai_success','ai_failed') THEN ?2 ELSE ?1 END",params![detail,cutoff])?;
+    conn.execute("DELETE FROM handling_runs WHERE created<?1 AND status NOT IN ('waiting','running')", [cutoff])?;
     let rows: Vec<(i64, i64, String)> = conn
         .prepare_cached(
             "SELECT seq, time, kind FROM task_audit WHERE seq <= ?1 AND seq < ?2 AND time < ?3 ORDER BY seq",
@@ -49,10 +77,13 @@ pub(crate) fn prune(conn: &Connection, days: u32, at: i64) -> Result<bool> {
         conn.execute("DELETE FROM task_audit WHERE seq = ?1", [seq])?;
     }
     retention::add(conn, "records", "kinds", rows.iter().map(|(_, t, k)| (*t, k.as_str())))?;
+    if compacted || !rows.is_empty() {
+        crate::data::audit::prune_versions(conn)?;
+    }
     let at_sql = "CASE WHEN archived_at > 0 THEN archived_at ELSE updated END";
     let tasks: Vec<(String, i64, String)> = conn
         .prepare_cached(&format!(
-            "SELECT id, {at_sql}, status FROM tasks WHERE archived = 1 AND {at_sql} < ?1 AND id NOT IN ({})",
+            "SELECT id, {at_sql}, status FROM tasks WHERE archived = 1 AND {at_sql} < ?1 AND id NOT IN (SELECT task_id FROM handling_runs) AND id NOT IN ({})",
             crate::data::tasks::TOOL_TASK_IDS
         ))?
         .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -61,22 +92,23 @@ pub(crate) fn prune(conn: &Connection, days: u32, at: i64) -> Result<bool> {
         conn.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
     }
     retention::add(conn, "tasks", "statuses", tasks.iter().map(|(_, t, s)| (*t, s.as_str())))?;
-    let history = prune_history(conn, at)?;
-    Ok(!rows.is_empty() || !tasks.is_empty() || history)
+    super::truncate(conn, cutoff)?;
+    let history = prune_history(conn, cutoff)?;
+    Ok(compacted || !rows.is_empty() || !tasks.is_empty() || history)
 }
 
-/// Keep groups of the last 90 days, the newest, those a report cites, and
+/// Keep groups inside the result retention window, the newest, those a report cites, and
 /// everything they were restored from; attempts those groups name, open or
 /// recent ones, the newest and the latest outcome; open, recent and
-/// latest-outcome morning jobs.
-pub(crate) fn prune_history(conn: &Connection, at: i64) -> Result<bool> {
-    let cutoff = at - HISTORY_DAYS * time::DAY;
+/// latest-outcome report jobs.
+pub(crate) fn prune_history(conn: &Connection, cutoff: i64) -> Result<bool> {
     let latest = outcome(conn)?.map(|o| (o.kind, o.id));
     let groups = groups(conn)?;
     let mut keep_groups: BTreeSet<String> =
         groups.iter().filter(|g| g.created >= cutoff).map(|g| g.id.clone()).collect();
     keep_groups.extend(groups.last().map(|g| g.id.clone()));
-    let cited = "SELECT body ->> '$.archive_group_id' FROM reports WHERE json_type(body, '$.archive_group_id') = 'text'";
+    let cited =
+        "SELECT body ->> '$.archive_group_id' FROM reports WHERE json_type(body, '$.archive_group_id') = 'text'";
     keep_groups.extend(rows::column::<String>(conn, cited, [])?);
     // Restore chains, newest first: each kept group keeps its source.
     for g in groups.iter().rev() {
@@ -96,9 +128,9 @@ pub(crate) fn prune_history(conn: &Connection, at: i64) -> Result<bool> {
     for a in attempts.iter().filter(|a| !keep_attempts.contains(&a.id) && latest != Some(("archive", a.id.clone()))) {
         changed += conn.execute("DELETE FROM archive_attempts WHERE id = ?1", [&a.id])?;
     }
-    let latest_job = latest.filter(|(kind, _)| *kind == "morning").map(|(_, id)| id);
+    let latest_job = latest.filter(|(kind, _)| *kind == "scheduled_report").map(|(_, id)| id);
     changed += conn.execute(
-        "DELETE FROM morning_jobs WHERE status NOT IN ('queued', 'running') AND business_day < ?1 AND id IS NOT ?2",
+        "DELETE FROM report_jobs WHERE status NOT IN ('queued', 'running') AND business_day < ?1 AND id IS NOT ?2",
         params![time::date_from(cutoff), latest_job],
     )?;
     Ok(changed > 0)

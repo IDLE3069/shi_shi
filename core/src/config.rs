@@ -22,6 +22,7 @@ pub struct Config {
     /// `None` leaves every purpose unconfigured.
     pub model_profiles: Option<ModelProfiles>,
     pub message_retention_days: u32,
+    pub result_retention_days: u32,
     pub codex: String,
     pub codex_models: Vec<Value>,
     pub codex_name: String,
@@ -56,6 +57,7 @@ impl Default for Config {
             ai_connections: Vec::new(),
             model_profiles: Some(ModelProfiles::default()),
             message_retention_days: 90,
+            result_retention_days: 365,
             codex: String::new(),
             codex_models: Vec::new(),
             codex_name: "默认 Codex".into(),
@@ -96,6 +98,7 @@ pub struct Connection {
     pub credential_id: Option<String>,
     pub models: Vec<Value>,
     pub stream: bool,
+    pub responses: bool,
 }
 
 impl Default for Connection {
@@ -111,6 +114,7 @@ impl Default for Connection {
             credential_id: None,
             models: Vec::new(),
             stream: true,
+            responses: false,
         }
     }
 }
@@ -165,8 +169,7 @@ impl Config {
         self.automatic_analysis_enabled() && self.message_filter_enabled
     }
 
-    /// Resolve the model route for a purpose. A profile field left empty
-    /// keeps the base value; a missing profile means "not configured".
+    /// A configured profile's empty effort selects the model's own default.
     pub fn model_choice(&self, purpose: &str) -> ModelChoice {
         let connection = self.ai_connections.first().map(|c| c.id.clone()).unwrap_or_default();
         let base = ModelChoice {
@@ -187,7 +190,7 @@ impl Config {
         ModelChoice {
             connection_id: pick(&choice.connection_id, base.connection_id),
             model: pick(&choice.model, base.model),
-            reasoning_effort: pick(&choice.reasoning_effort, base.reasoning_effort),
+            reasoning_effort: choice.reasoning_effort.clone(),
         }
     }
 

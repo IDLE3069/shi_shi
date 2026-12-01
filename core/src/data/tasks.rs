@@ -153,8 +153,84 @@ pub fn edit(conn: &Connection, v: &Value) -> Result<Value> {
             if submitted.get("tags").is_some_and(Value::is_array) {
                 next.tags = std::mem::take(&mut incoming.tags);
             }
+            if let Some(changes) = v.get("changes") {
+                for change in changes.as_array().ok_or("字段变更必须是列表")? {
+                    let field = change["field"].as_str().ok_or("缺少变更字段")?;
+                    let op = change["op"].as_str().ok_or("缺少字段操作")?;
+                    let value = &change["value"];
+                    if field == "description" {
+                        let text = value.as_str().ok_or("正文需要文本")?;
+                        match op {
+                            "set" => next.description = text.into(),
+                            "add" => next.description.push_str(text),
+                            "remove" => {
+                                let pos = change["at"].as_u64().ok_or("删除正文需要字符位置")? as usize;
+                                let byte = next
+                                    .description
+                                    .char_indices()
+                                    .map(|(i, _)| i)
+                                    .chain([next.description.len()])
+                                    .nth(pos)
+                                    .ok_or("正文位置无效")?;
+                                if !next.description[byte..].starts_with(text) {
+                                    crate::bail!("指定位置的正文已变化");
+                                }
+                                next.description.replace_range(byte..byte + text.len(), "");
+                            }
+                            _ => crate::bail!("未知正文操作"),
+                        }
+                    } else if field == "tags"
+                        || matches!(field, "evidence.direct" | "evidence.background" | "evidence.completion")
+                    {
+                        let values = value.as_array().ok_or("列表变更需要数组")?;
+                        let mut row = next.payload();
+                        let list = if field == "tags" { &mut row["tags"] } else { &mut row["evidence"][&field[9..]] };
+                        let list = list.as_array_mut().unwrap();
+                        match op {
+                            "set" => list.clone_from(values),
+                            "add" => {
+                                for entry in values {
+                                    if !list.contains(entry) {
+                                        list.push(entry.clone());
+                                    }
+                                }
+                            }
+                            "remove" => list.retain(|v| !values.contains(v)),
+                            _ => crate::bail!("未知列表操作"),
+                        }
+                        if field == "tags" {
+                            next.tags = from_json(&row["tags"])?;
+                            if next.tags.len() > 40 || next.tags.iter().any(|t| !tags::valid(t)) {
+                                crate::bail!("事项标签无效");
+                            }
+                        } else {
+                            next.evidence = from_json(&row["evidence"])?;
+                            if op != "remove" {
+                                let ids: Vec<String> = from_json(value)?;
+                                if live_messages(conn, &ids)?.len() != ids.len() {
+                                    crate::bail!("消息不存在或已撤回");
+                                }
+                            }
+                            model::normalize_evidence(&mut next.evidence);
+                        }
+                    } else if EDIT_FIELDS.contains(&field) && op == "set" {
+                        *next.text_field_mut(field).unwrap() = value.as_str().ok_or("字段需要文本")?.into();
+                    } else {
+                        crate::bail!("不支持的字段变更");
+                    }
+                }
+                if !next.due.is_empty() && model::deadline_ms(&next.due).is_none() {
+                    crate::bail!("截止时间需要完整日期和时间");
+                }
+                if !model::STATUSES.contains(&next.status.as_str()) {
+                    crate::bail!("事项状态无效");
+                }
+            }
             if let Some(follow) = submitted.get("follow_deadline").and_then(Value::as_bool) {
                 next.follow_deadline = follow;
+            }
+            if next == old {
+                return Ok(old.payload());
             }
             if next.due != old.due {
                 next.deadline_changed = time::now();
@@ -201,6 +277,17 @@ pub fn edit(conn: &Connection, v: &Value) -> Result<Value> {
         &before,
         &task.payload(),
     )?;
+    for change in v["changes"].as_array().into_iter().flatten().filter(|c| c["op"] == "set") {
+        let field = change["field"].as_str().unwrap();
+        let value = task.payload();
+        let value =
+            if let Some(role) = field.strip_prefix("evidence.") { &value["evidence"][role] } else { &value[field] };
+        conn.execute(
+            "UPDATE task_fields SET base=1,value=?1 WHERE field=?2 AND task_id=?3
+            AND version=(SELECT version FROM task_versions WHERE task_id=?3 AND updated=?4) AND base=0",
+            params![value.to_string(), field, task.id, task.updated],
+        )?;
+    }
     Ok(task.payload())
 }
 
@@ -396,7 +483,7 @@ pub const UNDOABLE: [&str; 4] = ["merge", "manual_edit", "manual_status", "manua
 pub fn undo(conn: &Connection, v: &Value) -> Result<Value> {
     let token = v["audit_id"].as_str().filter(|s| !s.is_empty()).ok_or("缺少记录索引")?;
     let row: Option<(String, String, Option<String>, Option<String>)> = conn
-        .query_row("SELECT kind, task_id, before, after FROM task_audit WHERE token = ?1", [token], |r| {
+        .query_row("SELECT kind, task_id, before, after FROM audit_history WHERE token = ?1", [token], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
@@ -417,6 +504,11 @@ pub fn undo(conn: &Connection, v: &Value) -> Result<Value> {
             vec![from_json(v)?]
         })
     };
+    if after["detail_expired"] == true
+        || after.as_array().is_some_and(|v| v.iter().any(|t| t["detail_expired"] == true))
+    {
+        crate::bail!("变更明细已过保留期，无法撤销");
+    }
     let olds = list(&before)?;
     let expected = list(&after)?;
     if expected.is_empty() {
@@ -429,21 +521,21 @@ pub fn undo(conn: &Connection, v: &Value) -> Result<Value> {
             _ => crate::bail!("事项此后已有修改，不能直接撤销，请手动编辑"),
         }
     }
+    let mut restored = Vec::new();
     if olds.is_empty() {
-        if let Some(mut t) = current.into_iter().find(|t| t.id == task_id) {
-            t.status = "无需处理".into();
-            t.updated = bump(t.updated);
-            save(conn, &t)?;
-        }
+        let mut t = current.remove(0);
+        t.status = "无需处理".into();
+        t.updated = bump(t.updated);
+        restored.push(store(conn, &t)?.payload());
     } else {
-        for mut old in olds {
-            let Some(now) = current.iter().find(|t| t.id == old.id) else { continue };
+        for (mut old, now) in olds.into_iter().zip(&current) {
             old.updated = bump(now.updated);
             old.manual = true;
-            save(conn, &old)?;
+            restored.push(store(conn, &old)?.payload());
         }
     }
-    audit::write(conn, "undo", &task_id, "撤销人工操作", &after, &before)?;
+    let restored = if kind == "merge" { Value::Array(restored) } else { restored.remove(0) };
+    audit::write(conn, "undo", &task_id, "撤销人工操作", &after, &restored)?;
     Ok(json!(true))
 }
 
@@ -716,7 +808,7 @@ pub fn generation_complete(conn: &Connection, draft: &Task, result: Result<Value
             t.updated = bump(draft.updated);
             save(conn, &t)?;
             let kind = if cancelled { "generation_interrupted" } else { "generation_failed" };
-            audit::write(conn, kind, &draft.id, &e.0, &draft.payload(), &Value::Null)?;
+            audit::write(conn, kind, &draft.id, &e.0, &draft.payload(), &t.payload())?;
             Ok(0)
         }
     }
@@ -758,33 +850,86 @@ pub fn list(conn: &Connection, filter: &str) -> Result<Vec<Task>> {
 /// Insert or replace a task with its tags and evidence. A new task takes the
 /// next number; `status_changed_at` moves only when the status changes.
 pub fn save(conn: &Connection, t: &Task) -> Result<()> {
-    let (number, changed): (i64, i64) = conn.query_row(
-        "SELECT coalesce((SELECT number FROM tasks WHERE id = ?1), (SELECT coalesce(max(number), 0) + 1 FROM tasks)),
-                coalesce((SELECT status_changed_at FROM tasks WHERE id = ?1 AND status = ?2), ?3)",
-        params![t.id, t.status, time::now()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let mut row = json!(t);
-    (row["number"], row["status_changed_at"], row["due_ms"]) =
-        (json!(number), json!(changed), json!(deadline_ms(&t.due)));
-    rows::put(conn, "tasks", "id", &row)?;
-    conn.execute("DELETE FROM task_tags WHERE task_id = ?1", [&t.id])?;
-    conn.execute(
-        "INSERT OR IGNORE INTO task_tags(task_id, kind, value) SELECT ?1, value ->> 'kind', value ->> 'value' FROM json_each(?2)",
-        params![t.id, json!(t.tags).to_string()],
-    )?;
-    conn.execute("DELETE FROM task_evidence WHERE task_id = ?1", [&t.id])?;
-    for (role, ids) in
-        [("direct", &t.evidence.direct), ("background", &t.evidence.background), ("completion", &t.evidence.completion)]
-    {
-        conn.execute(
-            "INSERT OR IGNORE INTO task_evidence(task_id, message_id, role, position) SELECT ?1, value, ?2, key FROM json_each(?3)",
-            params![t.id, role, json!(ids).to_string()],
-        )?;
+    let old = get(conn, &t.id)?;
+    let mut row = t.payload();
+    row["due_ms"] = json!(deadline_ms(&t.due));
+    if let Some(previous) = &old {
+        row["number"] = json!(previous.number);
+        row["status_changed_at"] =
+            json!(if t.status == previous.status { previous.status_changed_at } else { time::now() });
+        let mut before = previous.payload();
+        before["due_ms"] = json!(deadline_ms(&previous.due));
+        row.as_object_mut().unwrap().retain(|k, v| k == "id" || (k != "tags" && k != "evidence" && before[k] != *v));
+        if row.as_object().unwrap().len() > 1 {
+            rows::update(conn, "tasks", &["id"], &row)?;
+        }
+    } else {
+        row["number"] =
+            json!(conn.query_row("SELECT coalesce(max(number),0)+1 FROM tasks", [], |r| r.get::<_, i64>(0))?);
+        row["status_changed_at"] = json!(time::now());
+        rows::put(conn, "tasks", "id", &row)?;
+    }
+    let empty = Task::default();
+    let old = old.as_ref().unwrap_or(&empty);
+    if old.tags != t.tags {
+        for tag in old.tags.iter().filter(|x| !t.tags.contains(x)) {
+            conn.execute(
+                "DELETE FROM task_tags WHERE task_id=?1 AND kind=?2 AND value=?3",
+                params![t.id, tag.kind, tag.value],
+            )?;
+        }
+        let append = old
+            .tags
+            .iter()
+            .filter(|x| t.tags.contains(x))
+            .chain(t.tags.iter().filter(|x| !old.tags.contains(x)))
+            .eq(&t.tags);
+        let mut position: i64 =
+            conn.query_row("SELECT coalesce(max(position),-1) FROM task_tags WHERE task_id=?1", [&t.id], |r| r.get(0))?;
+        for tag in t.tags.iter().filter(|x| !old.tags.contains(x)) {
+            position += 1;
+            conn.execute(
+                "INSERT INTO task_tags(task_id,kind,value,position) VALUES(?1,?2,?3,?4)",
+                params![t.id, tag.kind, tag.value, position],
+            )?;
+        }
+        if !append {
+            for (n, tag) in t.tags.iter().enumerate() {
+                conn.execute(
+                    "UPDATE task_tags SET position=?4 WHERE task_id=?1 AND kind=?2 AND value=?3 AND position<>?4",
+                    params![t.id, tag.kind, tag.value, n as i64],
+                )?;
+            }
+        }
+    }
+    for (role, a, b) in [
+        ("direct", &old.evidence.direct, &t.evidence.direct),
+        ("background", &old.evidence.background, &t.evidence.background),
+        ("completion", &old.evidence.completion, &t.evidence.completion),
+    ] {
+        if a == b {
+            continue;
+        }
+        let (before, after) = (json!(a), json!(b));
+        if let Some((remove, add)) = audit::list_delta(before.as_array().unwrap(), after.as_array().unwrap()) {
+            if !remove.is_empty() {
+                conn.execute("DELETE FROM task_evidence WHERE task_id=?1 AND role=?2 AND message_id IN (SELECT value FROM json_each(?3))",params![t.id,role,json!(remove).to_string()])?;
+            }
+            if !add.is_empty() {
+                conn.execute("INSERT INTO task_evidence(task_id,role,message_id,position)
+                 SELECT ?1,?2,value,last+1+key FROM json_each(?3),(SELECT coalesce(max(position),-1) AS last FROM task_evidence WHERE task_id=?1 AND role=?2)",
+                 params![t.id,role,json!(add).to_string()])?;
+            }
+        } else {
+            conn.execute("DELETE FROM task_evidence WHERE task_id=?1 AND role=?2", params![t.id, role])?;
+            conn.execute(
+                "INSERT INTO task_evidence(task_id,role,message_id,position) SELECT ?1,?2,value,key FROM json_each(?3)",
+                params![t.id, role, after.to_string()],
+            )?;
+        }
     }
     Ok(())
 }
-
 /// Save and return the stored payload (with its number and status time).
 pub fn store(conn: &Connection, t: &Task) -> Result<Task> {
     save(conn, t)?;

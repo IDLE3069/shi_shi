@@ -82,9 +82,9 @@ fn usage(value: Option<shishi_acp::TokenUsage>) -> Value {
 
 /// Model catalog values are opaque ACP strings. Accept either the exact
 /// opaque value returned by discovery or a plain model id routed to the
-/// default account provider; never invent a value for an unadvertised route.
+/// session's current provider.
 pub(crate) fn model_route(value: &str) -> (String, String) {
-    serde_json::from_str(value).unwrap_or_else(|_| ("deepseek-account".into(), value.into()))
+    serde_json::from_str(value).unwrap_or_else(|_| (String::new(), value.into()))
 }
 
 fn readiness(c: &AiConnection, job: &Path, workdir: &Path) -> Result<shishi_acp::dsh::ReadinessConfig, String> {
@@ -312,26 +312,28 @@ pub fn models(c: &AiConnection, root: &Path) -> Result<Value, String> {
     }
     let (client, _profile) = discovery_client(c, root, root)?;
     let session = client.new_session(root, &[], RPC).map_err(|e| format!("ACP session/new 失败：{e}"))?;
-    let efforts = session
-        .effort_option()
-        .map(|o| o.choices.iter().map(|m| json!({"reasoningEffort":m.value,"description":m.name})).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let models = session
-        .model_option()
-        .map(|o| {
-            o.choices
-                .iter()
-                .map(|m| {
-                    json!({"model":m.value,"displayName":m.name,"providerName":m.group,
-                        "provider":serde_json::from_str::<Vec<String>>(&m.value).ok().and_then(|r|r.first().cloned()),
-                        "supportedReasoningEfforts":efforts})
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let efforts = |choices: &[shishi_acp::client::ConfigChoice]| {
+        choices
+            .iter()
+            .filter(|m| !m.value.is_empty())
+            .map(|m| json!({"reasoningEffort":m.value,"description":m.name}))
+            .collect::<Vec<_>>()
+    };
+    let mut models = Vec::new();
+    if let Some(option) = session.model_option() {
+        for m in &option.choices {
+            let choices =
+                client.model_efforts(&session, m, RPC).map_err(|e| format!("读取模型{}的推理强度失败：{e}", m.name))?;
+            models.push(json!({"model":m.value,"displayName":m.name,"providerName":m.group,
+                "provider":serde_json::from_str::<(String, String)>(&m.value).ok().map(|r| r.0),
+                "supportedReasoningEfforts":efforts(&choices)}));
+        }
+    }
     let current = session.current_model_route();
     client.shutdown();
-    Ok(json!({"models":models,"efforts":efforts,"current":current.map(|(p,m)|json!({"provider":p,"model":m}))}))
+    Ok(
+        json!({"models":models,"efforts":efforts(session.effort_choices()),"current":current.map(|(p,m)|json!({"provider":p,"model":m}))}),
+    )
 }
 
 /// A DSH route needs the launcher and a model.

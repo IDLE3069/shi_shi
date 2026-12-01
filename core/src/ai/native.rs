@@ -140,7 +140,6 @@ impl ModelRound for Native<'_, '_> {
     fn complete(
         &mut self,
         body: &Value,
-        _: &str,
         _: Instant,
         _: &AtomicBool,
         output_base: Option<u64>,
