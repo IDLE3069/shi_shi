@@ -56,3 +56,19 @@ fn winhttp_proxy_lists_and_bypass_patterns() {
     assert_eq!(proxy_for(&url, "c:3", "<local>"), Some("http://c:3".into()));
     assert!(wildcard("a*c*", "abcde") && !wildcard("a*x", "abc"));
 }
+
+#[test]
+fn machine_proxy_and_its_bypass_precede_the_current_users_proxy() {
+    let url = reqwest::Url::parse("https://api.example.com/path").unwrap();
+    let settings = |s: &str, bypass: &str| Some((s.to_owned(), bypass.to_owned()));
+    let user = || settings("https=user:80", "");
+    assert_eq!(configured_proxy(&url, None, user).as_deref(), Some("http://user:80"));
+    assert_eq!(configured_proxy(&url, None, || settings("user:80", "*.example.com")), None);
+    assert_eq!(configured_proxy(&url, None, || None), None);
+    for (bypass, expected) in [("", Some("http://machine:80")), ("*.example.com", None)] {
+        assert_eq!(
+            configured_proxy(&url, settings("machine:80", bypass), || panic!("machine settings apply")).as_deref(),
+            expected
+        );
+    }
+}

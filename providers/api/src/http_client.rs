@@ -258,11 +258,33 @@ fn system_proxy(url: &reqwest::Url) -> Option<String> {
         value
     }
     let mut info: WINHTTP_PROXY_INFO = unsafe { std::mem::zeroed() };
-    if unsafe { WinHttpGetDefaultProxyConfiguration(&mut info) } == 0 {
-        return None;
-    }
-    let (proxy, bypass) = unsafe { (take(info.lpszProxy), take(info.lpszProxyBypass)) };
-    (info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY).then(|| proxy_for(url, &proxy, &bypass)).flatten()
+    let machine = if unsafe { WinHttpGetDefaultProxyConfiguration(&mut info) } != 0 {
+        let settings = unsafe { (take(info.lpszProxy), take(info.lpszProxyBypass)) };
+        (info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY).then_some(settings)
+    } else {
+        None
+    };
+    configured_proxy(url, machine, || {
+        let mut user: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
+        if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut user) } == 0 {
+            return None;
+        }
+        unsafe {
+            GlobalFree(user.lpszAutoConfigUrl.cast());
+            Some((take(user.lpszProxy), take(user.lpszProxyBypass)))
+        }
+    })
+}
+
+// A bypass in an explicit machine configuration also takes precedence over the user's proxy.
+#[cfg(any(windows, test))]
+fn configured_proxy(
+    url: &reqwest::Url,
+    machine: Option<(String, String)>,
+    current_user: impl FnOnce() -> Option<(String, String)>,
+) -> Option<String> {
+    let (proxy, bypass) = machine.or_else(current_user)?;
+    proxy_for(url, &proxy, &bypass)
 }
 
 /// The first WinHTTP proxy entry for `url`, unless a bypass pattern matches.
