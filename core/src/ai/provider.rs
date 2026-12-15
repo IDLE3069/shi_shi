@@ -166,7 +166,7 @@ pub fn backend(connection: &AiConnection) -> std::result::Result<Arc<dyn Driver>
     match connection.driver.as_str() {
         "codex" => Ok(Arc::new(super::codex::Codex)),
         "api" => Ok(Arc::new(super::api::Api)),
-        "dsh" => Ok(Arc::new(super::dsh::Dsh)),
+        "dsh" | "opencode" => Ok(Arc::new(super::dsh::Acp)),
         _ => Err(unsupported(connection)),
     }
 }

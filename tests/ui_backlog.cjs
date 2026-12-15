@@ -13,52 +13,59 @@ function load(context, ...scripts) {
 
 function handlingFixture() {
   const elements = new Map();
-  for (const selector of ['#handling-project', '#handling-project-note', '#handling-start-note', '#dialog [data-handle="submit"]', '#handling-instructions'])
-    elements.set(selector, { value: '合成补充说明', classList: { toggle() {} } });
+  for (const selector of ['#handling-agent', '#handling-model', '#handling-effort', '#handling-models', '#handling-project', '#handling-project-note', '#dialog [data-handle="submit"]', '#handling-instructions'])
+    elements.set(selector, { value: '合成补充说明', dataset: {}, getAttribute() {}, setAttribute() {}, classList: { toggle() {} } });
   const listeners = [];
   const context = vm.createContext({
     document: { addEventListener(type, handler) { listeners.push([type, handler]); } },
     addEventListener() {},
     $: (selector) => elements.get(selector), esc: String, icon: () => '',
-    state: { handling: [] },
+    state: { handling: [] }, selected: 'task',
     setModal(html) { context.modal = html; },
     connections: [
       { id: 'codex', driver: 'codex', name: 'Codex', models: [] },
       { id: 'dsh', driver: 'dsh', name: 'DSH', models: [{ model: 'm', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] },
     ],
-    projects: [],
+    projects: [], picks: [],
     async rpc(method, params) {
-      if (method === 'handling_prepare') return { connections: context.connections, prompt: '合成提示词', suggested: '' };
+      if (method === 'handling_prepare') return { connections: context.connections, prompt: '合成提示词', suggested: '', picks: context.picks };
       assert.equal(method, 'handling_projects');
       context.projects.push(params.connection_id);
       return [{ id: params.connection_id + ':p', name: '合成项目', cwd: 'C:/synthetic' }];
     },
   });
   load(context, 'handling');
-  context.click = listeners.find(([type]) => type === 'click')[1];
-  context.choose = (connection, model = '') => {
-    vm.runInContext(`handlingMenu = { kind: 'model', host: { firstElementChild: {} }, input: { value: '' }, el: { querySelector() { return {}; } } }`, context);
-    context.click({ target: { closest(selector) {
-      return selector === '.handling-menu button' ? { dataset: { connection, model } } : null;
-    } } });
+  const [picker, action] = listeners.filter(([type]) => type === 'click').map(([, handler]) => handler);
+  context.projectOption = async (dataset, kind = 'project') => {
+    vm.runInContext(`handlingMenu = { kind: '${kind}', el: { remove() {} }, anchor: { setAttribute() {} } }`, context);
+    const button = { dataset }, event = { target: { closest(selector) {
+      return selector === '.handling-menu button' || (selector === '[data-handle]' && dataset.handle) ? button : null;
+    } } };
+    await picker(event);
+    await action(event);
+  };
+  load(context, 'ai-connections');
+  context.choose = async (connection, model) => {
+    await context.projectOption({ connection }, 'agent');
+    if (model) await context.projectOption({ model }, 'model');
   };
   return context;
 }
 
-test('client preference stays in memory and only selects an available client', async () => {
+test('an unsent draft remembers only the available client in memory', async () => {
   const c = handlingFixture();
   await vm.runInContext('beginHandling("task")', c);
   assert.equal(c.projects.at(-1), 'codex');
-  assert.match(vm.runInContext('handlingMenuItems("model", null, "")', c), /data-connection="dsh"/);
-  c.choose('dsh', 'm');
+  assert.match(vm.runInContext('handlingMenuItems("agent", "")', c), /data-connection="dsh"/);
+  await c.choose('dsh', 'm');
   await vm.runInContext('beginHandling("task")', c);
   assert.equal(c.projects.at(-1), 'dsh');
   assert.equal(vm.runInContext('handlingChoices.pick.model', c), '', 'only the client is remembered');
-  assert.match(c.modal, /DSH/);
+  assert.match(c.$('#handling-agent').innerHTML, /DSH/);
   c.connections = c.connections.filter((connection) => connection.driver === 'codex');
   await vm.runInContext('beginHandling("task")', c);
   assert.equal(c.projects.at(-1), 'codex');
-  assert.doesNotMatch(vm.runInContext('handlingMenuItems("model", null, "")', c), /DSH|dsh/);
+  assert.doesNotMatch(vm.runInContext('handlingMenuItems("agent", "")', c), /DSH|dsh/);
   c.connections = [];
   const count = c.projects.length;
   await assert.rejects(vm.runInContext('beginHandling("task")', c), /请先在设置中添加/);
@@ -71,19 +78,108 @@ test('client preference stays in memory and only selects an available client', a
 test('switching clients refreshes projects and preserves the instruction draft', async () => {
   const c = handlingFixture();
   await vm.runInContext('beginHandling("task")', c);
-  c.choose('dsh', 'm');
-  await new Promise(setImmediate);
+  await c.choose('dsh', 'm');
   assert.equal(vm.runInContext('handlingChoices.project', c), 'dsh:p');
   assert.equal(vm.runInContext('$("#handling-instructions").value', c), '合成补充说明');
-  assert.match(vm.runInContext('handlingChip(handlingChoices.pick)', c), /DSH/);
-  assert.match(vm.runInContext('handlingMenuItems("model", null, "")', c), /推理强度/);
-  assert.match(vm.runInContext('handlingChip({...handlingChoices.pick, effort:"high"})', c), /<small>high<\/small>/);
-  assert.match(vm.runInContext('handlingMenuItems("model", null, "")', c), /data-effort="high"[^>]*>high<\/button>/);
-  c.choose('codex');
-  await new Promise(setImmediate);
+  assert.match(c.$('#handling-agent').innerHTML, /DSH/);
+  assert.equal(c.$('#handling-models').hidden, false);
+  assert.equal(c.$('#handling-effort').hidden, false);
+  assert.match(vm.runInContext('handlingMenuItems("effort", "")', c), /data-effort="high".*>high<\/span>/);
+  await c.projectOption({ effort: 'high' }, 'effort');
+  assert.match(c.$('#handling-effort').innerHTML, /high/);
+  await c.choose('codex');
   assert.equal(vm.runInContext('handlingChoices.project', c), 'codex:p');
-  assert.doesNotMatch(vm.runInContext('handlingChip(handlingChoices.pick)', c), /默认模型|<small>/);
-  assert.doesNotMatch(vm.runInContext('handlingMenuItems("model", null, "")', c), /推理强度/);
+  assert.doesNotMatch(c.$('#handling-agent').innerHTML, /默认模型|<small>/);
+  assert.equal(c.$('#handling-models').hidden, true);
+  assert.equal(c.$('#handling-effort').hidden, true);
+});
+
+test('DSH launch confirms the first turn after the picker is closed', async () => {
+  const c = handlingFixture(), notices = [];
+  await c.beginHandling('task');
+  await c.choose('dsh', 'm');
+  Object.assign(c, {
+    async rpc(method, p) {
+      assert.equal(method, 'handling_start');
+      assert.equal(p.connection_id, 'dsh');
+      assert.equal(p.model, 'm');
+      return { run_id: 'new' };
+    },
+    closeModal() {}, refreshState() {}, toast: (s) => notices.push(s),
+  });
+  await vm.runInContext('handlingActions.submit("task")', c);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /首轮.*DSH/);
+});
+
+test('OpenCode lists and searches its projects, remembers the task folder and only browses on request', async () => {
+  const c = handlingFixture(), copied = [], paths = [], calls = [], notices = [];
+  c.connections = [{ id: 'oc', name: 'OpenCode', driver: 'opencode', models: [] }];
+  const rpc = c.rpc;
+  c.rpc = async (method, p) => {
+    if (method === 'handling_prepare') return { ...await rpc(method, p), folder: { id: 'c:\\OLD', cwd: 'c:\\OLD', name: '旧名称' } };
+    if (method === 'handling_projects') return [
+      ...await rpc(method, p), { id: 'oc:old', cwd: 'C:/old', name: '已登记项目' },
+    ];
+    if (method === 'pick') { paths.push(p.default_path); return c.picked; }
+    if (method === 'handling_start' || method === 'handling_open') { calls.push([method, p]); return method === 'handling_start' ? { run_id: 'new' } : null; }
+    return rpc(method, p);
+  };
+  Object.assign(c, { copyText: async value => copied.push(value), closeModal() {}, refreshState() {}, toast: (s) => notices.push(s) });
+  await c.beginHandling('task');
+  assert.deepEqual(c.projects, ['oc']);
+  assert.equal(vm.runInContext('handlingChoices.project', c), 'oc:old');
+  assert.equal(vm.runInContext('handlingChoices.list.length', c), 2);
+  assert.match(c.$('#handling-project').innerHTML, /已登记项目/);
+  const menu = query => vm.runInContext('handlingMenuItems("project", ' + JSON.stringify(query) + ')', c);
+  assert.match(menu('已登记'), /data-project="oc:old"/);
+  assert.doesNotMatch(menu('synthetic'), /oc:old/);
+  assert.match(menu('synthetic'), /data-project="oc:p"/);
+  assert.match(menu('无匹配'), /浏览本机目录/);
+  await c.projectOption({ project: 'oc:p' });
+  assert.equal(c.$('#handling-project').title, 'C:/synthetic');
+  assert.deepEqual(paths, []);
+  c.picked = 'c:\\OLD';
+  await c.projectOption({ handle: 'folder' });
+  assert.equal(vm.runInContext('handlingChoices.list.length', c), 2);
+  assert.match(c.$('#handling-project').innerHTML, /已登记项目/);
+  c.picked = 'D:/new folder';
+  await c.projectOption({ handle: 'folder' });
+  c.picked = null;
+  await c.projectOption({ handle: 'folder' });
+  assert.deepEqual(paths, ['C:/synthetic', 'C:/old', 'D:/new folder']);
+  assert.equal(c.$('#handling-project').title, 'D:/new folder');
+  assert.match(c.$('#handling-project').innerHTML, /new folder/);
+  assert.equal(c.$('#handling-effort').hidden, true);
+  await vm.runInContext('handlingActions.submit("task")', c);
+  c.state.handling = [{ id: 'new', task_id: 'task', driver: 'opencode', status: 'completed', thread_id: 'ses_test' }];
+  await vm.runInContext('handlingActions.start("task")', c);
+  assert.equal(calls[0][1].cwd, 'D:/new folder');
+  await c.beginHandling('task');
+  await c.projectOption({ project: 'oc:old' });
+  await vm.runInContext('handlingActions.submit("task")', c);
+  assert.equal(calls[2][1].cwd, 'C:/old');
+  assert.equal(calls[2][1].project_name, '已登记项目');
+  assert.deepEqual(calls.map(x => x[0]), ['handling_start', 'handling_open', 'handling_start']);
+  assert.deepEqual(copied, []);
+  assert.deepEqual(notices, ['已在OpenCode发起处置', '已在OpenCode发起处置']);
+  assert.doesNotMatch(c.modal, /按回车/);
+});
+
+test('an empty OpenCode catalog still allows browsing and other clients keep their own menu', async () => {
+  const c = handlingFixture(), original = c.rpc;
+  c.connections.push({ id: 'oc', name: 'OpenCode', driver: 'opencode', models: [] });
+  c.rpc = (method, p) => method === 'handling_projects' && p.connection_id === 'oc' ? [] : original(method, p);
+  await c.beginHandling('task');
+  assert.doesNotMatch(vm.runInContext('handlingMenuItems("project", "")', c), /浏览本机目录/);
+  await c.choose('oc');
+  assert.match(vm.runInContext('handlingMenuItems("project", "")', c), /浏览本机目录/);
+  assert.equal(c.$('#handling-project').disabled, false);
+  assert.equal(c.$('#dialog [data-handle="submit"]').disabled, true);
+  c.rpc = () => 'D:/chosen';
+  await c.projectOption({ handle: 'folder' });
+  assert.equal(c.$('#handling-project').title, 'D:/chosen');
+  assert.equal(c.$('#dialog [data-handle="submit"]').disabled, false);
 });
 
 test('API protocol defaults to Chat Completions and a saved Responses connection reopens selected', () => {
@@ -160,6 +256,7 @@ test('settings embeds system prompts before storage and omits the handling model
   assert.doesNotMatch(settings, /data-page="prompts"/);
   assert.match(settings, /data-model-profile="analysis"/);
   assert.match(settings, /data-model-profile="review"/);
+  assert.match(settings, /data-model-profile="report"[\s\S]*?value="__review__" selected>沿用归档分析/);
   assert.match(settings, /value="max">max<\/option>/);
   assert.match(settings, /data-model-profile="filter"/);
   assert.doesNotMatch(settings, /cfg-handling|data-model-profile="handling"/);
@@ -169,6 +266,9 @@ test('settings embeds system prompts before storage and omits the handling model
     { reasoningEffort: 'max' }, { reasoningEffort: 'ultra' }] }]; updateEfforts(true, 'cfg-review-model')`, c);
   assert.equal(effort.value, 'max');
   assert.equal(effort.innerHTML, '<option value="">default</option><option value="max">max</option><option value="ultra">ultra</option>');
+  vm.runInContext("profileCatalogs.review[0].supportedReasoningEfforts.unshift({reasoningEffort:'default'}); updateEfforts(false, 'cfg-review-model')", c);
+  assert.equal(effort.value, 'default');
+  assert.equal(effort.innerHTML.match(/>default</g).length, 1);
 });
 
 test('scope clicks combine and remove filters across the active and archive lists', async () => {
@@ -381,6 +481,51 @@ test('report deletion confirms the chosen ID and keeps report and archive naviga
   vm.runInContext('reportFilter.source="deleted-schedule"', c);
   c.renderReports();
   assert.equal(vm.runInContext('reportFilter.source', c), null);
+});
+
+test('archive batch navigation keeps the chosen details across refresh and follows the latest batch', async () => {
+  const events = {}, html = new Map(), calls = [];
+  const summary = (index, count) => ({id:'end-test', label:'下班归档', time:1, batch_index:index,
+    archive_batches:count, ai_summary:{summary:'合成汇总'+index}, delta_count:1});
+  const state = {reports:[summary(2,3)], reports_revision:'a'};
+  const c = vm.createContext({
+    document:{addEventListener(kind, fn) { events[kind]=fn; }, querySelector:() => 'body'},
+    CSS:{escape:String}, page:'archives', state, esc:String, date:String, clearTimeout, reviewTabs:() => '',
+    setHtml(key, value) { html.set(key, value); },
+    async rpc(method, p) {
+      assert.equal(method, 'report_detail');
+      assert.equal(p.id, 'end-test');
+      calls.push([p.section,p.batch]);
+      const count = state.reports[0].archive_batches, batch = p.batch ?? count-1;
+      return p.section === 'summary' ? {report:summary(batch,count)}
+        : {rows:[{detail:'合成变更'+batch}],next_offset:1,total:1};
+    },
+  });
+  load(c, 'reports');
+  const select = async index => {
+    events.click({target:{closest:()=>({dataset:{reportId:'end-test',reportBatch:String(index)}})}});
+    await new Promise(setImmediate);
+  };
+  c.renderReports();
+  assert.match(html.get('#view'), /第3批 \/ 共3批/);
+  assert.deepEqual(calls, []);
+  await select(1);
+  await c.loadReport(state.reports[0], 'delta');
+  assert.match(html.get('body'), /合成变更1/);
+  assert.deepEqual(calls, [['summary',1],['delta',1]]);
+  state.reports[0] = summary(3,4);
+  state.reports_revision = 'b';
+  c.renderReports();
+  await new Promise(setImmediate);
+  assert.match(html.get('body'), /第2批 \/ 共4批/);
+  await select(2);
+  await select(3);
+  assert.match(html.get('body'), /合成汇总3/);
+  assert.deepEqual(calls.at(-1), ['summary',3]);
+  state.reports[0] = summary(4,5);
+  state.reports_revision = 'c';
+  c.renderReports();
+  assert.match(html.get('#view'), /第5批 \/ 共5批/);
 });
 
 test('manual and scheduled forms share period choices and only manual reports offer exact dates', () => {

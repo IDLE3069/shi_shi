@@ -48,7 +48,10 @@ impl ConfigStore {
             let copy = config.clone();
             db.file(move || write_atomic(&path, &copy)).await?;
         }
-        *self.current.write().unwrap() = config.clone();
+        let old = std::mem::replace(&mut *self.current.write().unwrap(), config.clone());
+        if old.work_start != config.work_start || old.work_end != config.work_end {
+            db.work_changed.send_replace(());
+        }
         db.bump();
         Ok(config)
     }

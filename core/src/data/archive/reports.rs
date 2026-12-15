@@ -216,11 +216,25 @@ pub(crate) fn next_finished(conn: &Connection, at: i64) -> Result<i64> {
     Ok(outcome(conn)?.map_or(at, |o| at.max(o.finished.saturating_add(1))))
 }
 
-fn summary(report: &Value) -> Value {
+/// The catalogue uses the attempt ID so each stored batch remains accessible by its original report ID.
+fn catalogue_report(conn: &Connection, id: &str, batch: Option<i64>) -> Result<Value> {
+    if let Some(report) = bodies(conn, "WHERE id=?1", [id])?.pop() {
+        return Ok(report);
+    }
+    let total: i64 = conn.query_row("SELECT count(*) FROM reports WHERE nightly_attempt=?1", [id], |r| r.get(0))?;
+    let index = batch.unwrap_or(total - 1).max(0);
+    let mut report = bodies(conn, "WHERE nightly_attempt=?1 ORDER BY seq LIMIT 1 OFFSET ?2", params![id, index])?
+        .pop()
+        .ok_or("报表已不在当前历史中")?;
+    report["batch_index"] = index.into();
+    report["archive_batches"] = total.into();
+    Ok(report)
+}
+
+fn summary(id: &str, report: &Value) -> Value {
     let mut out = pick(
         report,
         &[
-            "id",
             "label",
             "date",
             "since",
@@ -229,6 +243,8 @@ fn summary(report: &Value) -> Value {
             "history_since",
             "detail_since",
             "attempt_id",
+            "batch_index",
+            "archive_batches",
             "time",
             "ai_summary",
             "summary_status",
@@ -241,7 +257,7 @@ fn summary(report: &Value) -> Value {
             "pending_analysis",
         ],
     );
-    out["id"] = report["id"].clone();
+    out["id"] = id.into();
     for (field, count) in [
         ("tasks", "task_count"),
         ("delta", "delta_count"),
@@ -263,10 +279,10 @@ pub(super) fn detail(conn: &Connection, p: &Value) -> Result<Value> {
         crate::bail!("报表已更新，请刷新后展开");
     }
     let id = p["id"].as_str().ok_or("缺少报表编号")?;
-    let report = bodies(conn, "WHERE id = ?1", [id])?.pop().ok_or("报表已不在当前历史中")?;
+    let report = catalogue_report(conn, id, p["batch"].as_i64())?;
     let section = p["section"].as_str().unwrap_or("summary");
     if section == "summary" {
-        return Ok(json!({"revision": revision, "report": summary(&report)}));
+        return Ok(json!({"revision": revision, "report": summary(id, &report)}));
     }
     if !SECTIONS.contains(&section) {
         crate::bail!("未知报表明细");
@@ -274,7 +290,7 @@ pub(super) fn detail(conn: &Connection, p: &Value) -> Result<Value> {
     let len = if report.get("since").is_some() {
         conn.query_row(
             "SELECT count(*) FROM report_rows WHERE report_id=?1 AND section=?2",
-            params![id, section],
+            params![report["id"].as_str(), section],
             |r| r.get::<_, i64>(0),
         )? as usize
     } else {
@@ -404,17 +420,30 @@ pub(crate) fn query(conn: &Connection, p: &Value) -> Result<Value> {
     let source = p["source"].as_str();
     let needle = p["query"].as_str().unwrap_or("").trim().to_lowercase();
     let offset = p["offset"].as_i64().unwrap_or(0).max(0);
-    let sql = "SELECT id,time,body ->> '$.date' AS date,body ->> '$.label' AS label FROM reports WHERE archive=?1 AND time>=?2 AND time<?3 AND (?4 IS NULL OR source_id=?4)
+    let sql = "WITH matched AS NOT MATERIALIZED (
+         SELECT * FROM reports WHERE archive=?1 AND time>=?2 AND time<?3 AND (?4 IS NULL OR source_id=?4)
          AND (?5='' OR has_text(body ->> '$.label',?5) OR EXISTS (
-             SELECT 1 FROM json_tree(body,'$.ai_summary') WHERE type='text' AND has_text(atom,?5)))
+             SELECT 1 FROM json_tree(body,'$.ai_summary') WHERE type='text' AND has_text(atom,?5))))
+         SELECT coalesce(nightly_attempt,id) AS id,time,body ->> '$.date' AS date,body ->> '$.label' AS label,
+            CASE WHEN nightly_attempt IS NOT NULL THEN (SELECT count(*) FROM reports b WHERE b.nightly_attempt=r.nightly_attempt AND b.seq<r.seq) END AS batch_index,
+            CASE WHEN nightly_attempt IS NOT NULL THEN (SELECT count(*) FROM reports b WHERE b.nightly_attempt=r.nightly_attempt) END AS archive_batches
+         FROM matched r WHERE nightly_attempt IS NULL OR NOT EXISTS (
+             SELECT 1 FROM reports b WHERE b.nightly_attempt=r.nightly_attempt AND b.seq>r.seq
+             AND EXISTS (SELECT 1 FROM matched m WHERE m.seq=b.seq))
          ORDER BY time DESC,seq DESC LIMIT 31 OFFSET ?6";
     let mut result = rows::objects(conn, sql, params![archive, since, until, source, needle, offset], &json!({}))?;
     let more = result.len() > 30;
     result.truncate(30);
     if let Some(first) = result.first_mut() {
-        let text: String =
-            conn.query_row("SELECT body FROM reports WHERE id=?1", [first["id"].as_str()], |r| r.get(0))?;
-        *first = summary(&serde_json::from_str(&text)?);
+        let id = first["id"].as_str().unwrap();
+        *first = summary(id, &catalogue_report(conn, id, first["batch_index"].as_i64())?);
+    }
+    for row in result.iter_mut().skip(1) {
+        if row["batch_index"].is_null() {
+            let fields = row.as_object_mut().unwrap();
+            fields.remove("batch_index");
+            fields.remove("archive_batches");
+        }
     }
     let sources = rows::objects(
         conn,

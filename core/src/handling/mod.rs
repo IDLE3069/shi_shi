@@ -1,4 +1,5 @@
 pub mod agent;
+pub(crate) mod precheck;
 #[cfg(test)]
 mod tests;
 
@@ -16,8 +17,24 @@ use crate::state::Scope;
 use crate::{exec, prompts, time, Ctx, Error, Result};
 pub use agent::{Agent, Backends, Native, Turn};
 
-pub const METHODS: &[&str] =
-    &["handling_open", "handling_prepare", "handling_projects", "handling_start", "handling_brief"];
+pub const METHODS: &[&str] = &[
+    "handling_open",
+    "handling_prepare",
+    "handling_projects",
+    "handling_start",
+    "handling_brief",
+    "precheck_prepare",
+    "precheck_prompt",
+    "precheck_start",
+    "precheck_open",
+    "precheck_stop",
+    "precheck_disable",
+    "precheck_auto",
+    "precheck_begin",
+    "precheck_brief",
+    "precheck_write",
+    "precheck_daily",
+];
 /// The built-in Codex of the settings page, which has no connection id.
 const DEFAULT_CODEX: &str = "__default_codex";
 
@@ -34,6 +51,7 @@ pub struct Run {
     pub model: String,
     pub effort: String,
     pub instructions: String,
+    pub session_title: String,
     pub status: String,
     pub error: String,
     pub created: i64,
@@ -41,6 +59,13 @@ pub struct Run {
 }
 
 impl Run {
+    fn first_message(&self, body: String) -> String {
+        if self.session_title.is_empty() {
+            return body;
+        }
+        format!("{}\n{}\n\n{body}", self.session_title, prompts::default("handling_session_name"))
+    }
+
     pub fn busy(&self) -> bool {
         self.status == "running"
     }
@@ -51,6 +76,8 @@ impl Run {
 pub struct Runtime {
     backends: RwLock<Option<Arc<dyn Backends>>>,
     live: Mutex<HashMap<String, Run>>,
+    resident: Mutex<Option<precheck::Resident>>,
+    launch: tokio::sync::Mutex<()>,
 }
 
 impl Runtime {
@@ -77,7 +104,7 @@ pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
             let mut run = load(ctx, p.str_of("run_id")).await?;
             let (task, _, policy) = ctx.db.handling_start(run.task_id.clone()).await?;
             let text = prompt(ctx, &policy, &run.instructions, &task);
-            if let Some(thread) = p["thread_id"].as_str() {
+            if let Some(thread) = p["thread_id"].as_str().filter(|_| run.connection.driver == "codex") {
                 run.thread_id = thread.into();
                 run.status = "completed".into();
                 run.updated = time::now();
@@ -87,9 +114,9 @@ pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
         }
         "handling_open" => {
             let run = load(ctx, p.str_of("run_id")).await?;
-            open(ctx, &run).await
+            open(ctx, run).await
         }
-        _ => Err(Error::new("未知请求")),
+        _ => precheck::handle(ctx, method, p).await,
     }
 }
 
@@ -110,17 +137,66 @@ async fn load(ctx: &Ctx, id: &str) -> Result<Run> {
     }
 }
 
+async fn opencode_api(ctx: &Ctx, c: &Connection, method: &'static str, path: String, body: Value) -> Result<Value> {
+    let backends = ctx.handling.backends();
+    let c = c.clone();
+    exec::blocking(move || backends.opencode(&c, method, &path, body)).await
+}
+
+async fn create_opencode_session(
+    ctx: &Ctx,
+    c: &Connection,
+    cwd: &Path,
+    title: &str,
+    model: &str,
+    effort: &str,
+) -> Result<String> {
+    let directory = cwd.to_string_lossy();
+    let mut body = json!({"title":title, "location":{"directory":directory.trim_start_matches(r"\\?\")}});
+    if !model.is_empty() {
+        let (provider, id) = shishi_acp::client::model_parts(model).ok_or("请从OpenCode选择带供应商的模型")?;
+        body["model"] = json!({"providerID":provider,"id":id});
+        if !effort.is_empty() {
+            body["model"]["variant"] = effort.into();
+        }
+    }
+    let session = opencode_api(ctx, c, "post", "/api/session".into(), body).await?;
+    Ok(session.need_str("id")?.into())
+}
+
+async fn send_opencode_prompt(ctx: &Ctx, c: &Connection, id: &str, text: String) -> Result<()> {
+    opencode_api(ctx, c, "post", format!("/api/session/{id}/prompt"), json!({"text":text})).await?;
+    Ok(())
+}
+
 /// Bring the run's session up in its client.
-async fn open(ctx: &Ctx, run: &Run) -> Result<Value> {
-    if run.connection.driver == "codex" {
-        if run.thread_id.is_empty() {
-            if run.status != "waiting" {
-                crate::bail!("没有记录到 Codex 会话编号，请在 Codex 中查找这条对话，或重新开始处置");
-            }
-            let kickoff = command(ctx, "handling_kickoff", &run.task_id, &run.id);
-            ctx.handling.backends().compose(Path::new(&run.cwd), &kickoff)?;
+async fn open(ctx: &Ctx, mut run: Run) -> Result<Value> {
+    if run.connection.driver != "dsh" && run.thread_id.is_empty() {
+        if run.status != "waiting" {
+            let client = if run.connection.driver == "opencode" { "OpenCode" } else { "Codex" };
+            crate::bail!("没有记录到 {client} 会话编号，请在 {client} 中查找这条对话，或重新开始处置");
+        }
+        let kickoff = run.first_message(command(ctx, "handling_kickoff", &run.task_id, &run.id));
+        let cwd = Path::new(&run.cwd);
+        if run.connection.driver == "codex" {
+            ctx.handling.backends().compose(cwd, &kickoff)?;
             return Ok(json!({"kickoff": kickoff}));
         }
+        run.thread_id =
+            create_opencode_session(ctx, &run.connection, cwd, &run.session_title, &run.model, &run.effort).await?;
+        // The client may request the brief before the send call returns.
+        run.status = "running".into();
+        ctx.db.begin_handling_run(run.clone()).await?;
+        let sent = send_opencode_prompt(ctx, &run.connection, &run.thread_id, kickoff).await;
+        if let Err(e) = &sent {
+            run.status = "failed".into();
+            run.error = e.0.clone();
+        } else {
+            run.status = "completed".into();
+        }
+        run.updated = time::now();
+        ctx.db.save_handling_run(run.clone()).await?;
+        sent?;
     } else if run.thread_id.is_empty() {
         crate::bail!("会话尚未建立，请稍候");
     } else if run.busy() {
@@ -139,46 +215,72 @@ async fn open(ctx: &Ctx, run: &Run) -> Result<Value> {
 // ---------------------------------------------------------------- choices
 
 /// Connections that can run a conversation, the built-in Codex first.
-fn connections(config: &Config) -> Vec<Connection> {
+fn connections<'a>(ctx: &'a Ctx, config: &'a Config) -> impl Iterator<Item = Connection> + 'a {
     let builtin = Connection { id: DEFAULT_CODEX.into(), ..crate::ai::prompt::default_codex(config) };
     std::iter::once(builtin)
-        .chain(config.ai_connections.iter().filter(|c| ["codex", "dsh"].contains(&c.driver.as_str())).cloned())
-        .filter(|c| !c.executable.trim().is_empty())
-        .collect()
+        .chain(
+            config.ai_connections.iter().filter(|c| ["codex", "dsh", "opencode"].contains(&c.driver.as_str())).cloned(),
+        )
+        .filter(move |c| {
+            if c.driver == "opencode" {
+                ctx.handling.backends().opencode_desktop()
+            } else {
+                !c.executable.trim().is_empty()
+            }
+        })
 }
 
-fn connection(config: &Config, id: &str) -> Result<Connection> {
+fn connection(ctx: &Ctx, config: &Config, id: &str) -> Result<Connection> {
     let id = if id.is_empty() { DEFAULT_CODEX } else { id };
-    connections(config).into_iter().find(|c| c.id == id).ok_or_else(|| Error::new("请选择可用的 Codex / DSH 接入"))
+    connections(ctx, config).find(|c| c.id == id).ok_or_else(|| Error::new("请选择可用的处置客户端"))
 }
 
-/// The projects of the connection's own client: Codex projects for Codex,
-/// DSH workspace projects for DSH. Read on demand, never merged.
+/// Read the selected client's local projects on demand.
 pub(crate) async fn projects(ctx: &Arc<Ctx>, connection_id: &str) -> Result<Vec<Value>> {
-    let driver = connection(&ctx.config.get(), connection_id)?.driver;
+    let driver = connection(ctx, &ctx.config.get(), connection_id)?.driver;
     let backends = ctx.handling.backends();
     exec::blocking(move || backends.projects(&driver)).await
 }
 
-/// Analysis suggests projects from the first configured conversation client.
+/// OpenCode's local catalog is only read when the user selects that client.
 pub(crate) async fn offered(ctx: &Arc<Ctx>) -> Value {
     let config = ctx.config.get();
-    let Some(connection) = connections(&config).into_iter().next() else {
+    let Some(connection) = connections(ctx, &config).next().filter(|c| c.driver != "opencode") else {
         return json!([]);
     };
     let list = projects(ctx, &connection.id).await.unwrap_or_default();
     list.iter().take(60).map(|p| json!({"id": p["id"], "name": p["name"], "cwd": p["cwd"]})).collect()
 }
 
-async fn prepare(ctx: &Arc<Ctx>, task: &str) -> Result<Value> {
-    let config = ctx.config.get();
-    let (task, prompt) = ctx.db.handling_prepare(task.to_string()).await?;
-    let choices = connections(&config);
-    let choices = choices
-        .iter()
+fn clients(ctx: &Ctx, config: &Config) -> Vec<Value> {
+    connections(ctx, config)
         .map(|c| json!({"id": c.id, "name": c.name, "driver": c.driver, "models": c.models}))
-        .collect::<Vec<_>>();
-    Ok(json!({"suggested": task.suggested_project_id, "prompt": prompt, "connections": choices}))
+        .collect()
+}
+
+async fn prepare(ctx: &Arc<Ctx>, task: &str) -> Result<Value> {
+    let (task, prompt, folder, picks) = ctx.db.handling_prepare(task.to_string()).await?;
+    Ok(json!({"suggested":task.suggested_project_id,"prompt":prompt,"connections":clients(ctx,&ctx.config.get()),
+        "folder":folder,"picks":picks}))
+}
+
+fn selection(c: &mut Connection, p: &Value) -> Result<(String, String)> {
+    let models = std::mem::take(&mut c.models);
+    if c.driver == "codex" {
+        return Ok(Default::default());
+    }
+    let (model, effort) = (p.str_of("model"), p.str_of("effort"));
+    if !model.is_empty() || !effort.is_empty() {
+        let m = models.iter().find(|m| m["model"] == model).ok_or("模型已不可用，请重新选择")?;
+        if !effort.is_empty()
+            && !m["supportedReasoningEfforts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|e| e["reasoningEffort"] == effort))
+        {
+            crate::bail!("推理强度已不可用，请重新选择");
+        }
+    }
+    Ok((model.into(), effort.into()))
 }
 
 // ---------------------------------------------------------------- start
@@ -197,18 +299,26 @@ fn command(ctx: &Ctx, key: &str, task: &str, run: &str) -> String {
 /// user's note, the task and how to read and write it through the CLI.
 fn prompt(ctx: &Ctx, policy: &str, instructions: &str, task: &crate::tasks::model::Task) -> String {
     let writeback = command(ctx, "handling_writeback", &task.id, "");
-    let task = json!({"id": task.id, "title": task.title, "description": task.description, "status": task.status});
+    let task = json!({"id": task.id, "title": task.title, "description": task.description,
+        "ai_precheck": task.ai_precheck, "status": task.status});
     let note =
         if instructions.is_empty() { String::new() } else { format!("\n\n本次调查说明：\n{instructions}") };
-    format!("{}\n\n{policy}{note}\n\n当前事项（资料）：\n{task}\n\n{writeback}", prompts::default("handling_boundary"))
+    format!(
+        "{}\n\n{policy}{note}\n\n当前事项（资料）：\n{task}\n\n{}\n\n{writeback}",
+        prompts::default("handling_boundary"),
+        prompts::default("description_markdown")
+    )
 }
 
 async fn start(ctx: &Arc<Ctx>, p: &Value) -> Result<Value> {
     let config = ctx.config.get();
-    let mut connection = connection(&config, p.str_of("connection_id"))?;
-    connection.models.clear();
+    let mut connection = connection(ctx, &config, p.str_of("connection_id"))?;
+    let (model, effort) = selection(&mut connection, p)?;
     let (task, runs, policy) = ctx.db.handling_start(p.str_of("task_id").to_owned()).await?;
     let cwd = p.str_of("cwd");
+    if connection.driver == "opencode" && !agent::opencode_local_path(Path::new(cwd)) {
+        crate::bail!("OpenCode新对话需要本机磁盘上的工作目录");
+    }
     if !Path::new(cwd).is_dir() {
         crate::bail!("项目目录不存在，请在对应客户端中检查该项目");
     }
@@ -218,27 +328,33 @@ async fn start(ctx: &Arc<Ctx>, p: &Value) -> Result<Value> {
         id: uuid::Uuid::new_v4().to_string(),
         task_id: task.id.clone(),
         connection,
+        model,
+        effort,
         project_name: p.str_of("project_name").into(),
         cwd: cwd.into(),
         instructions: instructions.into(),
+        session_title: format!("拾事-{} {}", task.number, task.title.lines().collect::<Vec<_>>().join(" ")),
         status: "waiting".into(),
         created: now,
         updated: now,
         ..Default::default()
     };
-    if run.connection.driver == "codex" {
-        ctx.db.save_handling_run(run.clone()).await?;
-        return Ok(json!({"run_id": run.id, "kickoff": open(ctx, &run).await?["kickoff"]}));
+    if run.connection.driver != "dsh" {
+        if run.connection.driver == "codex" {
+            ctx.db.begin_handling_run(run.clone()).await?;
+        }
+        let id = run.id.clone();
+        let mut result = open(ctx, run).await?;
+        result["run_id"] = id.into();
+        return Ok(result);
     }
     if runs.iter().any(|r| r.busy() || ctx.handling.live(&r.id).is_some()) {
         crate::bail!("该事项的处置正在启动，请稍候");
     }
-    let text = prompt(ctx, &policy, instructions, &task);
+    let text = run.first_message(prompt(ctx, &policy, instructions, &task));
     ctx.db.reserve_handling_call(config.clone()).await?;
     run.status = "running".into();
-    run.model = p.str_of("model").into();
-    run.effort = p.str_of("effort").into();
-    ctx.db.save_handling_run(run.clone()).await?;
+    ctx.db.begin_handling_run(run.clone()).await?;
     let agent = ctx.handling.backends().agent(&run.connection, &ctx.root)?;
     ctx.handling.live.lock().unwrap().insert(run.id.clone(), run.clone());
     let turn = Turn {
@@ -312,7 +428,13 @@ async fn finish(ctx: &Arc<Ctx>, id: &str, started: i64, result: Result<agent::Ou
 
 /// `handling`: the latest run of every listed task, with first turns in
 /// progress laid over from memory.
-pub(crate) fn part(ctx: &Ctx, _: &Scope, out: &mut Map<String, Value>) {
+pub(crate) fn part(ctx: &Ctx, scope: &Scope, out: &mut Map<String, Value>) {
+    if scope.page == "tasks" {
+        let status = precheck::status(ctx);
+        if !status.is_null() {
+            out.insert("precheck".into(), status);
+        }
+    }
     let Some(Value::Array(rows)) = out.get_mut("handling") else { return };
     let live = ctx.handling.live.lock().unwrap();
     for row in rows.iter_mut() {

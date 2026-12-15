@@ -68,6 +68,7 @@ fn prepared_server_passes_only_the_ticket() {
         app_exe: base.join("shishi.exe"),
         model: None,
         effort: None,
+        required_mode: None,
     };
     let prepared = prepare(&base, &spec).unwrap();
     assert_eq!(prepared.server.name, "shishi_submit");

@@ -94,3 +94,18 @@ async fn full_config_save_replaces_and_reports_type_errors() {
     assert_eq!(handle(&ctx, "config", c).await.unwrap(), json!(true));
     assert!(serde_json::to_value(&*ctx.config.get()).unwrap().get("unknown").is_none());
 }
+
+#[tokio::test]
+async fn full_config_save_rejects_empty_and_partial_objects_without_resetting() {
+    let ctx = ctx();
+    let mut initial = Config::default();
+    initial.leaders = vec!["甲".into()];
+    initial.daily_calls = 200;
+    ctx.config.save(&ctx.db, initial.clone()).await.unwrap();
+
+    let empty = handle(&ctx, "config", json!({})).await.unwrap_err().0;
+    assert!(empty.contains("state") && empty.contains("settings_patch"));
+    let partial = handle(&ctx, "config", json!({"work_start": "09:00"})).await.unwrap_err().0;
+    assert!(partial.contains("settings_patch"));
+    assert_eq!(*ctx.config.get(), initial);
+}

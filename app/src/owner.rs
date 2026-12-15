@@ -52,7 +52,7 @@ pub fn start(args: Args, root: PathBuf, data: PathBuf) -> Result<Option<Arc<Owne
     let deadline = Instant::now() + Duration::from_secs(20);
     while lock.try_lock().is_err() {
         if let Ok(Some(route)) = wire::probe(&root) {
-            if wire::call(&route, method, json!({})).and_then(wire::success).is_ok() {
+            if wire::call(&route, method, json!({}), None).and_then(wire::success).is_ok() {
                 return Ok(None);
             }
         }
@@ -89,11 +89,16 @@ impl Owner {
     /// Host methods the core does not own; everything else is core's.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn handle(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, String> {
-        self.route(method, params, false)
+        self.route(method, params, None)
     }
 
     /// `cli`: a console request, which notifies the tasks it changes.
-    fn route(self: &Arc<Self>, method: &str, params: Value, cli: bool) -> Result<Value, String> {
+    fn route(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+        cli: Option<(&str, Option<std::net::TcpStream>)>,
+    ) -> Result<Value, String> {
         match method {
             "cli_methods" => return Ok(crate::cli::methods()),
             "cli_skill" => return Ok(crate::cli::skill(&self.root)),
@@ -108,8 +113,8 @@ impl Owner {
             return Err("此平台不支持此操作".into());
         }
         match cli {
-            true => self.rt.call_cli(method, params),
-            false => self.rt.call(method, params),
+            Some((client, peer)) => self.rt.call_cli(method, params, client, peer),
+            None => self.rt.call(method, params),
         }
         .map_err(|e| e.0)
     }
@@ -121,7 +126,7 @@ impl Owner {
         service::start(
             self.data.clone(),
             self.owners.clone(),
-            Arc::new(move |method: &str, params| owner.route(method, params, true)),
+            Arc::new(move |method: &str, params, client, peer| owner.route(method, params, Some((client, peer)))),
             Arc::new(signal),
         )
     }
@@ -130,6 +135,7 @@ impl Owner {
     /// running requests up to 30 s to leave.
     pub fn shutdown(&self) {
         self.owners.close();
+        self.ctx.events.stop();
         self.ctx.exec.interrupt(None);
         shishi_core::process::shutdown();
         let _ = shishi_core::Host::plugin_reset(&*self.host);

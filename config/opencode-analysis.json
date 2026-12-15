@@ -1,0 +1,20 @@
+{
+  "default_agent": "shishi-analysis",
+  "agents": {
+    "shishi-analysis": {
+      "mode": "primary",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "shishi_submit_submit_analysis", "resource": "*", "effect": "allow" }
+      ]
+    }
+  },
+  "policies": [
+    { "action": "tool.use", "resource": "*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shishi_submit_submit_analysis:*", "effect": "allow" },
+    { "action": "mcp.use", "resource": "*", "effect": "deny" },
+    { "action": "mcp.use", "resource": "shishi_submit", "effect": "allow" },
+    { "action": "plugin.use", "resource": "*", "effect": "deny" },
+    { "action": "skill.use", "resource": "*", "effect": "deny" }
+  ]
+}

@@ -133,6 +133,8 @@ pub struct ModelProfiles {
     pub filter: Option<ModelChoice>,
     pub analysis: Option<ModelChoice>,
     pub review: Option<ModelChoice>,
+    /// An unset report route shares the archive model.
+    pub report: Option<ModelChoice>,
 }
 
 impl Default for ModelProfiles {
@@ -140,7 +142,7 @@ impl Default for ModelProfiles {
         let choice = |effort: &str| {
             Some(ModelChoice { model: "gpt-6-astra".into(), reasoning_effort: effort.into(), ..Default::default() })
         };
-        Self { filter: choice("low"), analysis: choice("low"), review: choice("high") }
+        Self { filter: choice("low"), analysis: choice("low"), review: choice("high"), report: None }
     }
 }
 
@@ -171,7 +173,8 @@ impl Config {
 
     /// A configured profile's empty effort selects the model's own default.
     pub fn model_choice(&self, purpose: &str) -> ModelChoice {
-        let connection = self.ai_connections.first().map(|c| c.id.clone()).unwrap_or_default();
+        let connection =
+            self.ai_connections.iter().find(|c| c.driver != "opencode").map(|c| c.id.clone()).unwrap_or_default();
         let base = ModelChoice {
             connection_id: connection,
             model: self.model.clone(),
@@ -180,6 +183,7 @@ impl Config {
         let Some(p) = &self.model_profiles else { return base };
         let route = match purpose {
             "message_filter" => &p.filter,
+            "report" if p.report.is_some() => &p.report,
             "archive" | "learning" | "prompt_review" | "report" | "advice_revision" => &p.review,
             _ => &p.analysis,
         };

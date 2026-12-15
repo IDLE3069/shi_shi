@@ -316,6 +316,68 @@ async fn all_batches_of_one_attempt_finish_in_that_attempt() {
 }
 
 #[tokio::test]
+async fn work_end_batches_share_one_catalogue_entry_and_keep_their_details() {
+    let ctx = ctx();
+    write(&ctx, |c| {
+        for day in 1..=30 {
+            let id = format!("end-{day:02}");
+            store::put_report(
+                c,
+                &json!({"id":format!("r{day}"),"attempt_id":id,"trigger":"nightly_archive",
+                "time":if day==30 {200} else {day},"label":"下班归档"}),
+            )?;
+        }
+        for (id, time) in [("first", 300), ("middle", 300), ("last", 200)] {
+            store::put_report(
+                c,
+                &json!({"id":id,"attempt_id":"end-test","trigger":"nightly_archive",
+                "time":time,"label":"下班归档","ai_summary":{"summary":id},"tasks":[{"title":id}]}),
+            )?;
+        }
+        for id in ["manual-1", "manual-2"] {
+            store::put_report(
+                c,
+                &json!({"id":id,"attempt_id":"manual","trigger":"manual_archive","time":1,"label":"手动归档"}),
+            )?;
+        }
+        store::put_report(c, &json!({"id":"normal","time":300,"label":"下班归档"}))?;
+        Ok(())
+    })
+    .await;
+    let page = dispatch(&ctx, "state", json!({"page":"archives"})).await.unwrap();
+    let rows = page["reports"].as_array().unwrap();
+    assert_eq!((rows.len(), &page["reports_more"]), (30, &json!(true)));
+    let head = &rows[0];
+    assert_eq!(head["id"], "end-test");
+    assert_eq!(head["archive_batches"], 3);
+    assert_eq!(head["ai_summary"]["summary"], "last");
+    assert_eq!(head["batch_index"], 2);
+    assert_eq!(rows[1]["id"], "end-30");
+    assert_eq!(rows.iter().filter(|r| r["id"] == "end-test").count(), 1);
+    let second = dispatch(&ctx, "state", json!({"page":"archives","report_filter":{"offset":30}})).await.unwrap();
+    let ids: Vec<_> = second["reports"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["manual-2", "manual-1", "end-01"]);
+    assert_eq!(second["reports_more"], false);
+    let filtered =
+        dispatch(&ctx, "state", json!({"page":"archives","report_filter":{"query":"middle"}})).await.unwrap();
+    assert_eq!(filtered["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["reports"][0]["batch_index"], 1);
+    for (index, title) in ["first", "middle", "last"].into_iter().enumerate() {
+        let mut p = json!({"id":"end-test","revision":page["reports_revision"],"batch":index});
+        let summary = dispatch(&ctx, "report_detail", p.clone()).await.unwrap();
+        assert_eq!(summary["report"]["id"], "end-test");
+        assert_eq!(summary["report"]["ai_summary"]["summary"], title);
+        p["section"] = json!("tasks");
+        assert_eq!(dispatch(&ctx, "report_detail", p).await.unwrap()["rows"][0]["title"], title);
+    }
+    let original =
+        dispatch(&ctx, "report_detail", json!({"id":"first","revision":page["reports_revision"]})).await.unwrap();
+    assert_eq!(original["report"]["id"], "first");
+    let regular = dispatch(&ctx, "state", json!({"page":"reports"})).await.unwrap();
+    assert_eq!(regular["reports"][0]["id"], "normal");
+}
+
+#[tokio::test]
 async fn batches_read_evidence_page_by_page_up_to_the_budget() {
     let ctx = ctx();
     for i in 0..9 {

@@ -138,6 +138,7 @@ async fn projects_come_only_from_the_chosen_connections_client() {
 #[tokio::test]
 async fn codex_composes_then_binds_the_desktop_thread_through_its_brief() {
     let (ctx, fake) = setup().await;
+    ctx.db.write_precheck(json!({"task_id":TASK,"updated":0,"ai_precheck":"待核对凭证"})).await.unwrap();
     let cwd = ctx.root.join("work");
     let started = call(
         &ctx,
@@ -161,6 +162,7 @@ async fn codex_composes_then_binds_the_desktop_thread_through_its_brief() {
     assert_eq!(composed[0].0, cwd);
     let kickoff = &composed[0].1;
     assert_eq!(started["kickoff"], *kickoff);
+    assert!(kickoff.starts_with("拾事-1 合成事项\n"));
     assert!(kickoff.contains(&id) && kickoff.contains("handling brief") && kickoff.contains("| Out-String"));
     assert!(kickoff.contains("10013"));
     assert!(kickoff.contains(&format!("--root '{}'", ctx.host.install_root().display())));
@@ -185,6 +187,8 @@ async fn codex_composes_then_binds_the_desktop_thread_through_its_brief() {
     let brief = call(&ctx, "handling_brief", json!({"run_id": id, "thread_id": "th-1"})).await.unwrap();
     let text = brief.as_str().unwrap();
     assert!(text.contains("先查报销") && text.contains("合成事项"));
+    assert!(text.contains(r#""ai_precheck":"待核对凭证""#) && text.contains(r#""description":"""#));
+    assert!(text.contains(crate::prompts::default("description_markdown")));
     assert!(text.contains(&format!("tasks get '{TASK}'")) && text.contains("call action"), "{text}");
     // The CLI takes the installation root, never the data directory, and
     // PowerShell waits for the GUI-subsystem program only when it reads the output.
@@ -210,20 +214,173 @@ async fn codex_composes_then_binds_the_desktop_thread_through_its_brief() {
 }
 
 #[tokio::test]
+async fn opencode_sends_once_and_continues_in_the_created_session() {
+    let (ctx, fake) = setup().await;
+    ctx.config
+        .update(&ctx.db, |c| {
+            c.codex.clear();
+            c.ai_connections.push(Connection {
+                id: "open".into(),
+                name: "OpenCode".into(),
+                driver: "opencode".into(),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let cwd = ctx.root.join("work");
+    let params = json!({"task_id": TASK, "cwd": cwd, "connection_id": "open", "instructions":"先核实进度"});
+    assert!(call(&ctx, "handling_start", params.clone()).await.is_err());
+    *fake.opencode_desktop.lock().unwrap() = true;
+    let prepare = call(&ctx, "handling_prepare", json!({"task_id":TASK})).await.unwrap();
+    assert_eq!(prepare["connections"][0]["driver"], "opencode");
+    assert_eq!(offered(&ctx).await, json!([]));
+    let projects = call(&ctx, "handling_projects", json!({"connection_id":"open"})).await.unwrap();
+    assert_eq!(projects[0]["id"], "opencode:p");
+
+    let start = call(&ctx, "handling_start", params).await.unwrap();
+    let id = start["run_id"].as_str().unwrap().to_owned();
+    assert!(start.get("kickoff").is_none());
+    assert_eq!(call(&ctx, "handling_prepare", json!({"task_id":TASK})).await.unwrap()["folder"]["cwd"], json!(cwd));
+    assert!(fake.composed.lock().unwrap().is_empty());
+    {
+        let requests = fake.api.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "post");
+        assert_eq!(requests[0].1, "/api/session");
+        assert_eq!(requests[0].2["location"]["directory"], json!(cwd));
+        assert_eq!(requests[0].2["title"], "拾事-1 合成事项");
+        assert_eq!(requests[1].0, "post");
+        assert_eq!(requests[1].1, "/api/session/ses_precheck/prompt");
+        let kickoff = requests[1].2["text"].as_str().unwrap();
+        assert!(kickoff.starts_with("拾事-1 合成事项\n") && kickoff.contains(&format!("handling brief '{id}'")));
+    }
+    let mut run = ctx.db.handling_run(id.clone()).await.unwrap().unwrap();
+    assert_eq!((run.status.as_str(), run.thread_id.as_str()), ("completed", "ses_precheck"));
+    assert_eq!(*fake.opened.lock().unwrap(), ["ses_precheck"]);
+    let brief = call(&ctx, "handling_brief", json!({"run_id":id,"thread_id":"codex-thread"})).await.unwrap();
+    let text = brief.as_str().unwrap();
+    assert!(text.contains("合成事项") && text.contains("先核实进度"));
+    assert_eq!(ctx.db.handling_run(id.clone()).await.unwrap().unwrap(), run);
+    call(&ctx, "handling_open", json!({"run_id":id})).await.unwrap();
+    assert_eq!(*fake.opened.lock().unwrap(), ["ses_precheck", "ses_precheck"]);
+    assert_eq!(fake.api.lock().unwrap().len(), 2);
+    assert!(fake.turns.lock().unwrap().is_empty());
+    let calls: i64 =
+        ctx.db.test_read(|db| Ok(db.query_row("SELECT count(*) FROM usage_daily", [], |r| r.get(0))?)).await.unwrap();
+    assert_eq!(calls, 0);
+
+    run.status = "waiting".into();
+    run.thread_id.clear();
+    let mut old = json!(run);
+    old.as_object_mut().unwrap().remove("session_title");
+    ctx.db.save_handling_run(serde_json::from_value(old).unwrap()).await.unwrap();
+    *fake.send_error.lock().unwrap() = true;
+    let failed = call(&ctx, "handling_open", json!({"run_id":id})).await.unwrap_err();
+    assert_eq!(failed.0, "发送失败");
+    let saved = ctx.db.handling_run(id.clone()).await.unwrap().unwrap();
+    assert_eq!((saved.status.as_str(), saved.thread_id.as_str()), ("failed", "ses_precheck"));
+    call(&ctx, "handling_open", json!({"run_id":id})).await.unwrap();
+    let api = fake.api.lock().unwrap();
+    assert_eq!(api.len(), 4);
+    assert_eq!(api[3].2["text"], command(&ctx, "handling_kickoff", TASK, &id));
+    assert_eq!(fake.opened.lock().unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(&ctx.root);
+}
+
+#[tokio::test]
+async fn project_models_are_separate_for_handling_and_precheck_and_stale_picks_never_send() {
+    let (ctx, fake) = setup().await;
+    *fake.opencode_desktop.lock().unwrap() = true;
+    let hour = time::minute_of_day(time::now()) / 60;
+    ctx.config
+        .update(&ctx.db, move |c| {
+            c.work_start = format!("{hour:02}:00");
+            c.work_end = format!("{:02}:00", (hour + 2) % 24);
+            c.ai_connections.push(Connection {
+                id: "oc".into(),
+                driver: "opencode".into(),
+                models: vec![
+                    json!({"model":"lab/a/b","supportedReasoningEfforts":[{"reasoningEffort":"max"}]}),
+                    json!({"model":"lab/c"}),
+                ],
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let cwd = ctx.root.join("work");
+    let req = json!({"connection_id":"oc","task_id":TASK,"cwd":cwd,"model":"lab/a/b","effort":"max","instructions":"仅此一次"});
+    for (field, value) in [("model", "lab/missing"), ("effort", "ultra")] {
+        let mut bad = req.clone();
+        bad[field] = value.into();
+        assert!(call(&ctx, "handling_start", bad).await.unwrap_err().0.contains("重新选择"));
+    }
+    for auto in [false, true] {
+        call(&ctx, "precheck_auto", json!({"auto":auto})).await.unwrap();
+        let pending = call(&ctx, "precheck_prepare", json!({})).await.unwrap();
+        assert_eq!(pending["auto"], auto);
+        assert_ne!(pending["daily"], true);
+        assert!(pending["status"].is_null());
+    }
+    assert!(fake.api.lock().unwrap().is_empty());
+    let first = call(&ctx, "handling_start", req.clone()).await.unwrap();
+    let run = ctx.db.handling_run(first["run_id"].as_str().unwrap().into()).await.unwrap().unwrap();
+    assert_eq!((run.model.as_str(), run.effort.as_str()), ("lab/a/b", "max"));
+    assert!(run.connection.models.is_empty());
+    assert_eq!(fake.api.lock().unwrap()[0].2["model"], json!({"providerID":"lab","id":"a/b","variant":"max"}));
+    let other = ctx.root.join("w");
+    call(&ctx, "handling_start", json!({"connection_id":"oc","task_id":TASK,"cwd":other})).await.unwrap();
+    assert!(fake.api.lock().unwrap()[2].2.get("model").is_none());
+    call(&ctx, "handling_start", req.clone()).await.unwrap();
+    let picks = json!([{"connection_id":"oc","cwd":cwd,"model":"lab/a/b","effort":"max"},
+                       {"connection_id":"oc","cwd":other,"model":"","effort":""}]);
+    assert_eq!(call(&ctx, "handling_prepare", req.clone()).await.unwrap()["picks"], picks);
+    let options = json!({"connection_id":"oc","project":{"cwd":cwd},"focus":["待处理"],"model":"lab/c"});
+    call(&ctx, "precheck_start", json!({"options":options,"daily":true})).await.unwrap();
+    call(&ctx, "precheck_stop", json!({})).await.unwrap();
+    let saved = call(&ctx, "precheck_prepare", json!({})).await.unwrap();
+    assert_eq!(saved["picks"], json!([{"connection_id":"oc","cwd":cwd,"model":"lab/c","effort":""}]));
+    assert_eq!(saved["connections"][1]["models"][0]["model"], "lab/a/b");
+    assert_eq!(call(&ctx, "handling_prepare", req).await.unwrap()["picks"], picks);
+    let key = ctx.db.precheck().await.unwrap()["key"].clone();
+    crate::dispatch(&ctx, "work_state", json!({"date":time::today(),"kind":"workday"})).await.unwrap();
+    call(&ctx, "precheck_daily", json!({"run_id":key})).await.unwrap();
+    call(&ctx, "precheck_stop", json!({})).await.unwrap();
+    ctx.config
+        .update(&ctx.db, |c| {
+            c.ai_connections[0].models.pop();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let err = call(&ctx, "precheck_daily", json!({"run_id":key})).await.unwrap_err();
+    assert!(err.0.contains("模型已不可用"));
+    let api = fake.api.lock().unwrap();
+    assert_eq!(api.len(), 11);
+    assert_eq!(api[6].2["model"], json!({"providerID":"lab","id":"c"}));
+    assert_eq!(api[7].2["sessionID"], "ses_precheck");
+    assert_eq!(api[9].2["model"], api[6].2["model"]);
+    let _ = std::fs::remove_dir_all(&ctx.root);
+}
+
+#[tokio::test]
 async fn a_running_first_turn_blocks_a_second_start_and_dsh_is_raised_with_its_project() {
     let (ctx, fake) = setup().await;
     let dsh = Connection {
         id: "c-dsh".into(),
         driver: "dsh".into(),
         executable: "synthetic-dsh.cmd".into(),
+        models: vec![json!({"model":"lab/dsh","supportedReasoningEfforts":[{"reasoningEffort":"high"}]})],
         ..Default::default()
     };
     ctx.config.update(&ctx.db, |c| Ok(c.ai_connections.push(dsh))).await.unwrap();
     fake.script.lock().unwrap().push(("sess", Ok("completed")));
     let (release, hold) = mpsc::channel();
     *fake.hold.lock().unwrap() = Some(hold);
-    let start =
-        json!({"task_id": TASK, "cwd": ctx.root.join("w"), "connection_id": "c-dsh", "project_name": "合成项目"});
+    let start = json!({"task_id": TASK, "cwd": ctx.root.join("w"), "connection_id": "c-dsh", "project_name": "合成项目", "model":"lab/dsh","effort":"high"});
     let id = call(&ctx, "handling_start", start.clone()).await.unwrap()["run_id"].as_str().unwrap().to_string();
     let again = call(&ctx, "handling_start", start).await.unwrap_err();
     assert_eq!(again.0, "该事项的处置正在启动，请稍候");
@@ -234,6 +391,9 @@ async fn a_running_first_turn_blocks_a_second_start_and_dsh_is_raised_with_its_p
     assert_eq!(busy.0, "首轮进行中，结束后即可继续");
     release.send(()).unwrap();
     let run = settled(&ctx, &id).await;
+    assert!(fake.turns.lock().unwrap()[0].0.starts_with("拾事-1 合成事项\n"));
+    let (_, _, model, effort) = &fake.turns.lock().unwrap()[0];
+    assert_eq!((model.as_str(), effort.as_str()), ("lab/dsh", "high"));
     assert_eq!((run.status.as_str(), run.thread_id.as_str()), ("completed", "sess"));
     assert!(fake.opened.lock().unwrap().is_empty(), "DSH takes the session over in its own client");
     // dsh://open only raises DSH, so the reply names the project and session.
@@ -276,6 +436,195 @@ async fn a_failed_turn_keeps_its_error_and_a_restart_interrupts_running_rows() {
         ctx.db.handling_run(waiting["run_id"].as_str().unwrap().into()).await.unwrap().unwrap().status,
         "waiting"
     );
+    let _ = std::fs::remove_dir_all(&ctx.root);
+}
+
+#[tokio::test]
+async fn precheck_copies_without_a_client_and_stops_the_only_listener() {
+    let (ctx, fake) = setup().await;
+    ctx.config
+        .update(&ctx.db, |c| {
+            c.codex.clear();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let opts = json!({"focus":["待处理","被阻塞"], "existing":true, "ignore_schedule":["rule-1"], "instructions":"核对到期时间"});
+    let copy = call(&ctx, "precheck_prompt", opts.clone()).await.unwrap();
+    let copy = copy.as_str().unwrap();
+    for part in [
+        "precheck begin",
+        "--cursor shishi-precheck",
+        "--focus '待处理,被阻塞'",
+        "--include-existing",
+        "--ignore-schedule 'rule-1'",
+        "--ignore-client shishi-precheck",
+        "--client-id shishi-precheck",
+        "precheck write '<预研编号>' '<事项ID>' --updated <最新updated>",
+        "覆盖ai_precheck",
+        "拾事会显示“AI预研”标题",
+        "--stop-outside-work-hours",
+        "核对到期时间",
+        "<预研编号>",
+    ] {
+        assert!(copy.contains(part), "{part}");
+    }
+    assert!(precheck::status(&ctx).is_null() && fake.composed.lock().unwrap().is_empty());
+    assert!(call(&ctx, "precheck_prompt", json!({"focus":["待处理"],"ignore_schedule":["'"]})).await.is_err());
+    let id = call(&ctx, "precheck_begin", json!({})).await.unwrap();
+    assert!(call(&ctx, "precheck_begin", json!({})).await.is_err());
+    let p = json!({"precheck":id,"timeout_sec":0});
+    let mut waiting = std::pin::pin!(crate::dispatch(&ctx, "events_wait", p.clone()));
+    tokio::select! {
+        biased;
+        v = &mut waiting => panic!("unexpected wait result {v:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let tasks = json!({"page":"tasks"});
+    let active = crate::state::snapshot(&ctx, &tasks).await.unwrap();
+    assert_eq!(active["precheck"]["waiting"], true);
+    assert!(crate::state::snapshot(&ctx, &json!({"page":"inbox"})).await.unwrap().get("precheck").is_none());
+    assert!(crate::dispatch(&ctx, "events_wait", p.clone()).await.is_err());
+    let mut write = json!({"run_id":id,"task_id":TASK,"updated":0,"ai_precheck":"已核实"});
+    let mut outside = write.clone();
+    outside["run_id"] = "other".into();
+    assert!(call(&ctx, "precheck_write", outside).await.is_err());
+    let updated = call(&ctx, "precheck_write", write.clone()).await.unwrap();
+    assert_eq!(updated["ai_precheck"], "已核实");
+    assert_eq!(updated["description"], "");
+    assert_eq!(updated["manual"], false);
+    assert_eq!(updated["content_updated_at"], 0);
+    assert!(call(&ctx, "precheck_write", write.clone()).await.is_err());
+    write["updated"] = updated["updated"].clone();
+    let revision = ctx.db.revision();
+    assert_eq!(call(&ctx, "precheck_write", write.clone()).await.unwrap(), updated);
+    assert_eq!(ctx.db.revision(), revision);
+    write["ai_precheck"] = "  ".into();
+    assert!(call(&ctx, "precheck_write", write.clone()).await.is_err());
+    write["ai_precheck"] = "新结论".into();
+    call(&ctx, "precheck_stop", json!({})).await.unwrap();
+    assert_eq!(waiting.await.unwrap()["precheck_stopped"], true);
+    assert_eq!(crate::dispatch(&ctx, "events_wait", p).await.unwrap()["precheck_stopped"], true);
+    assert!(call(&ctx, "precheck_write", write).await.is_err());
+    assert!(precheck::status(&ctx).is_null());
+    let stopped =
+        crate::state::snapshot(&ctx, &json!({"page":"tasks","core_revision":active["core_revision"]})).await.unwrap();
+    assert!(stopped.get("precheck").is_none());
+    let _ = std::fs::remove_dir_all(&ctx.root);
+}
+
+#[tokio::test]
+async fn precheck_codex_hands_over_a_short_instruction_and_reads_the_current_preset() {
+    let (ctx, fake) = setup().await;
+    let opts = json!({"connection_id":DEFAULT_CODEX,"project":{"cwd":ctx.root.join("work")},
+        "focus":["处理中"],"instructions":"查看最新进展"});
+    let reply = call(&ctx, "precheck_start", json!({"options":opts,"daily":true})).await.unwrap();
+    let plan = ctx.db.precheck().await.unwrap();
+    let kickoff = reply["kickoff"].as_str().unwrap();
+    assert!(
+        kickoff.contains("precheck brief") && kickoff.contains("precheck daily") && !kickoff.contains("查看最新进展")
+    );
+    assert_eq!(fake.composed.lock().unwrap()[0].1, kickoff);
+    let args = json!({"run_id":plan["key"],"thread_id":"th-precheck"});
+    let brief = call(&ctx, "precheck_brief", args.clone()).await.unwrap();
+    assert!(
+        brief.as_str().unwrap().contains("查看最新进展") && !brief.as_str().unwrap().contains("--include-existing")
+    );
+    call(&ctx, "precheck_open", json!({})).await.unwrap();
+    assert_eq!(*fake.opened.lock().unwrap(), ["th-precheck"]);
+    assert_eq!(call(&ctx, "precheck_prepare", json!({})).await.unwrap()["options"], opts);
+    call(&ctx, "precheck_stop", json!({})).await.unwrap();
+    assert!(call(&ctx, "precheck_brief", args.clone()).await.is_err());
+    call(&ctx, "precheck_disable", json!({})).await.unwrap();
+    assert!(call(&ctx, "precheck_daily", args).await.is_err());
+    let _ = std::fs::remove_dir_all(&ctx.root);
+}
+
+#[tokio::test]
+async fn precheck_dsh_opens_the_client_without_reserving_or_running_a_hidden_turn() {
+    let (ctx, fake) = setup().await;
+    ctx.config
+        .update(&ctx.db, |c| {
+            c.ai_connections.push(Connection {
+                id: "client".into(),
+                driver: "dsh".into(),
+                executable: "synthetic.cmd".into(),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let p = json!({"options":{"connection_id":"client","project":{"cwd":ctx.root.join("work")},"focus":["待处理"]}});
+    let reply = call(&ctx, "precheck_start", p).await.unwrap();
+    assert!(reply["paste"].as_str().unwrap().contains("precheck begin"));
+    assert_eq!(fake.opened.lock().unwrap().len(), 1);
+    assert!(fake.turns.lock().unwrap().is_empty());
+    assert!(precheck::status(&ctx).is_null());
+    let _ = std::fs::remove_dir_all(&ctx.root);
+}
+
+#[tokio::test]
+async fn precheck_opencode_registers_one_daily_job_and_opens_the_created_session() {
+    let (ctx, fake) = setup().await;
+    *fake.opencode_desktop.lock().unwrap() = true;
+    ctx.config
+        .update(&ctx.db, |c| {
+            c.work_start = "09:15".into();
+            c.ai_connections.push(Connection { id: "open".into(), driver: "opencode".into(), ..Default::default() });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let cwd = ctx.root.join("work");
+    let p = json!({"options":{"connection_id":"open","project":{"cwd":cwd},"focus":["待处理"]},"daily":true});
+    call(&ctx, "precheck_start", p.clone()).await.unwrap();
+    assert!(call(&ctx, "precheck_start", p.clone()).await.is_err());
+    assert_eq!(*fake.opened.lock().unwrap(), ["ses_precheck"]);
+    call(&ctx, "precheck_stop", json!({})).await.unwrap();
+    call(&ctx, "precheck_start", p).await.unwrap();
+    call(&ctx, "precheck_stop", json!({})).await.unwrap();
+    let key = ctx.db.precheck().await.unwrap()["key"].clone();
+    let scheduled = json!({"run_id":key});
+    let hour = time::minute_of_day(time::now()) / 60;
+    ctx.config
+        .update(&ctx.db, move |c| {
+            c.work_start = format!("{hour:02}:00");
+            c.work_end = format!("{:02}:00", (hour + 2) % 24);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for kind in ["holiday", "workday"] {
+        crate::dispatch(&ctx, "work_state", json!({"date":time::today(),"kind":kind})).await.unwrap();
+        call(&ctx, "precheck_daily", scheduled.clone()).await.unwrap();
+        assert_eq!(precheck::status(&ctx).is_null(), kind == "holiday");
+    }
+    assert_eq!(fake.opened.lock().unwrap().len(), 2, "scheduled launch must not take focus");
+    call(&ctx, "precheck_disable", json!({})).await.unwrap();
+    let req = fake.api.lock().unwrap();
+    assert_eq!(req.len(), 8);
+    assert_eq!(req[0].1, "/api/session");
+    assert_eq!(req[0].2["location"]["directory"], json!(cwd));
+    assert!(req[0].2.get("model").is_none());
+    assert_eq!(req[1].1, "/api/experimental/automation");
+    assert_eq!(req[1].2["sessionID"], "ses_precheck");
+    assert!(req[1].2.get("directory").is_none());
+    assert_eq!(req[1].2["trigger"]["cron"], "15 09 * * *");
+    assert_eq!(req[1].2["action"]["type"], "shell");
+    assert!(req[1].2["action"]["command"].as_str().unwrap().contains("precheck daily"));
+    assert_eq!(req[2].1, "/api/session/ses_precheck/prompt");
+    assert!(req[2].2["text"].as_str().unwrap().contains("precheck brief"));
+    assert_eq!(req[7].0, "delete");
+    assert_eq!(req[7].1, "/api/experimental/automation/aut_precheck");
+    drop(req);
+    call(&ctx, "precheck_stop", json!({})).await.unwrap();
+    let options = ctx.db.precheck().await.unwrap()["options"].clone();
+    call(&ctx, "precheck_start", json!({"options":options,"daily":false})).await.unwrap();
+    let req = fake.api.lock().unwrap();
+    assert_eq!(req.len(), 10);
+    assert_eq!(req[8].1, "/api/session");
+    assert_eq!(req[9].1, "/api/session/ses_precheck/prompt");
     let _ = std::fs::remove_dir_all(&ctx.root);
 }
 

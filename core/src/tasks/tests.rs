@@ -967,9 +967,9 @@ fn console_changes_notify_and_window_edits_stay_silent() {
     let t = rt.call("edit", json!({"task": {"title": "窗口新建", "status": "待处理"}})).unwrap();
     rt.call("action", json!({"id": t["id"], "updated": t["updated"], "action": "done"})).unwrap();
     assert!(host.0.lock().unwrap().is_empty(), "window edits are silent");
-    let c = rt.call_cli("edit", json!({"task": {"title": "CLI 新建", "status": "待处理"}})).unwrap();
-    rt.call_cli("action", json!({"id": c["id"], "updated": c["updated"], "action": "done"})).unwrap();
-    rt.call_cli("tasks_query", json!({})).unwrap();
+    let c = rt.call_cli("edit", json!({"task": {"title": "CLI 新建", "status": "待处理"}}), "", None).unwrap();
+    rt.call_cli("action", json!({"id": c["id"], "updated": c["updated"], "action": "done"}), "", None).unwrap();
+    rt.call_cli("tasks_query", json!({}), "", None).unwrap();
     let events = host.0.lock().unwrap();
     let notices = events
         .iter()
@@ -1085,4 +1085,146 @@ fn a_monthly_report_queues_once_with_its_own_range_and_creates_no_task() {
     c.execute("UPDATE report_jobs SET status='running'", []).unwrap();
     assert!(gate(), "a due scheduled report may run outside office hours");
     assert!(edit::list(&c, "1").unwrap().is_empty());
+}
+
+#[test]
+fn ai_rewrites_keep_sections_and_the_next_cli_update_still_replaces_them() {
+    let c = conn();
+    let first = "<!-- ai-precheck:start -->\n### 预研\n- **结论**：待验证\n<!-- ai-precheck:end -->";
+    let last = "<!-- check.2:start -->\n`run`\n<!-- check.2:end -->";
+    let t = create(&c, json!({"title":"检查","description":format!("目标\n\n{first}\n\n{last}")}));
+    let action = json!({"fields":[{"field":"description","value":"**更新目标**"}],"reason":"最新消息"});
+    let changed = crate::analysis::apply::materialize(&action, Some(&t)).unwrap();
+    assert_eq!(changed.description, format!("**更新目标**\n\n{first}\n\n{last}"));
+    let second = first.replace("待验证", "合并项的结论");
+    let mut merged = t.clone();
+    merged.description.push_str(&format!("\n\n{second}"));
+    let updated = crate::analysis::apply::materialize(&action, Some(&merged)).unwrap();
+    assert_eq!(updated.description, format!("{}\n\n{second}", changed.description));
+    let prepared = edit::ai_edit_prepare(&c, &json!({"task":t.payload(),"text":"补充进度"})).unwrap();
+    let proposed = format!("目标\n\n{}\n\n- 已核对", first.replace("待验证", "错误结论"));
+    let result = json!({"changes":[{"field":"description","value":proposed}],"tag_changes":[],"reason":"进度"});
+    edit::ai_edit_complete(&c, prepared, &result).unwrap();
+    let saved = get(&c, &t.id);
+    assert_eq!(saved.description, format!("目标\n\n{first}\n\n- 已核对\n\n{last}"));
+    let next = edit::edit(
+        &c,
+        &json!({"task":{"id":t.id,"updated":saved.updated},
+        "changes":[{"field":"description","op":"section","key":"ai-precheck","value":"**已验证**"}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        next["description"],
+        format!("目标\n\n<!-- ai-precheck:start -->\n**已验证**\n<!-- ai-precheck:end -->\n\n- 已核对\n\n{last}")
+    );
+}
+
+#[test]
+fn description_section_replaces_in_place_is_idempotent_and_rejects_broken_markers() {
+    let c = conn();
+    let t = create(&c, json!({"title": "预研事项", "description": "人工前文"}));
+    let section = |c: &Connection, key: &str, value: &str| {
+        let current = get(c, &t.id);
+        edit::edit(
+            c,
+            &json!({
+                "task": {"id": t.id, "updated": current.updated},
+                "changes": [{"field": "description", "op": "section", "key": key, "value": value}]
+            }),
+        )
+    };
+
+    let first = section(&c, "ai-precheck", "第一版\r\n要点").unwrap();
+    assert_eq!(first["description"], "人工前文\n\n<!-- ai-precheck:start -->\n第一版\n要点\n<!-- ai-precheck:end -->");
+    let v1 = first["updated"].as_i64().unwrap();
+
+    // Idempotent rewrite does not bump updated.
+    let same = section(&c, "ai-precheck", "第一版\n要点").unwrap();
+    assert_eq!(same["updated"], v1);
+
+    // Append human suffix, then replace section in place preserving prefix and suffix.
+    let with_suffix = edit::edit(
+        &c,
+        &json!({
+            "task": {"id": t.id, "updated": v1},
+            "changes": [{"field": "description", "op": "add", "value": "\n\n人工后文"}]
+        }),
+    )
+    .unwrap();
+    assert!(with_suffix["updated"].as_i64().unwrap() > v1);
+    let updated = section(&c, "ai-precheck", "第二版").unwrap();
+    assert_eq!(
+        updated["description"],
+        "人工前文\n\n<!-- ai-precheck:start -->\n第二版\n<!-- ai-precheck:end -->\n\n人工后文"
+    );
+
+    // Empty body removes only the section cleanly.
+    let cleared = section(&c, "ai-precheck", "  ").unwrap();
+    assert_eq!(cleared["description"], "人工前文\n\n人工后文");
+
+    // Empty description gets section without leading blank lines.
+    let empty = create(&c, json!({"title": "空正文"}));
+    let filled = edit::edit(
+        &c,
+        &json!({
+            "task": {"id": empty.id, "updated": empty.updated},
+            "changes": [{"field": "description", "op": "section", "key": "inspection:2026-12-11", "value": "正常"}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(filled["description"], "<!-- inspection:2026-12-11:start -->\n正常\n<!-- inspection:2026-12-11:end -->");
+
+    // Reject invalid keys and marker injection.
+    assert!(section(&c, "bad--key", "内容").is_err());
+    assert!(section(&c, "bad key", "内容").is_err());
+    assert!(section(&c, "ai-precheck", "越界 <!-- ai-precheck:end --> 注入").is_err());
+
+    assert!(section(&c, "ai-precheck", "~~~md\n示例").is_err());
+    assert_eq!(get(&c, &t.id).description, "人工前文\n\n人工后文");
+
+    // Reject missing end marker to protect existing text.
+    let broken = create(&c, json!({"title": "残缺标记", "description": "前文\n<!-- ai-precheck:start -->\n未闭合"}));
+    let failed = edit::edit(
+        &c,
+        &json!({
+            "task": {"id": broken.id, "updated": broken.updated},
+            "changes": [{"field": "description", "op": "section", "key": "ai-precheck", "value": "新内容"}]
+        }),
+    );
+    assert_eq!(err(failed), "正文区块缺少结束标记");
+}
+
+#[test]
+fn section_updates_leave_markdown_examples_alone() {
+    let c = conn();
+    let block = "<!-- review:start -->\n原文\n<!-- review:end -->";
+    let examples = format!("行内 `<!-- review:start -->`\n\n````md\n{block}\n```\n````\n\n  ~~~\n{block}\n  ~~~");
+    let mut task = create(&c, json!({"title":"示例","description":format!("{examples}\n\n{block}")}));
+    let saved = edit::edit(
+        &c,
+        &json!({"task":{"id":task.id,"updated":task.updated},
+            "changes":[{"field":"description","op":"section","key":"review","value":"更新"}]}),
+    )
+    .unwrap();
+    assert_eq!(saved["description"], format!("{examples}\n\n{}", block.replace("原文", "更新")));
+    task.set_ai_text("description", &examples).unwrap();
+    assert_eq!(task.description, format!("{examples}\n\n{block}"));
+    task.set_ai_text("description", "新正文").unwrap();
+    assert_eq!(task.description, format!("新正文\n\n{block}"));
+}
+
+#[test]
+fn a_second_start_cannot_swallow_the_text_before_a_complete_section() {
+    let c = conn();
+    let text = "<!-- note:start -->\n人工正文\n<!-- note:start -->\n内容\n<!-- note:end -->";
+    let mut t = create(&c, json!({"title":"标记不完整","description":text}));
+    assert!(edit::edit(
+        &c,
+        &json!({"task":{"id":t.id,"updated":t.updated},
+        "changes":[{"field":"description","op":"section","key":"note","value":""}]})
+    )
+    .is_err());
+    assert_eq!(get(&c, &t.id).description, text);
+    assert!(t.set_ai_text("description", "修改后的正文").is_err());
+    assert_eq!(t.description, text);
 }

@@ -4,12 +4,6 @@ use crate::ai::prompt::Route;
 use crate::config::{Config, Connection as AiConnection};
 use crate::testing::serve;
 
-#[test]
-fn composer_encodes_url_bytes() {
-    assert_eq!(encode("a b/中"), "a%20b%2F%E4%B8%AD");
-    assert_eq!(encode("AZaz09-._~'&?%\\"), "AZaz09-._~%27%26%3F%25%5C");
-}
-
 fn route(executable: &str) -> Route {
     let mut connection = AiConnection::default();
     connection.executable = executable.into();

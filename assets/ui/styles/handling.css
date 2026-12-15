@@ -88,39 +88,18 @@
   max-height: calc(100dvh - 48px);
 }
 
-/* Pickers: the model chip sits bottom-left (start dialog foot, follow-up
-   composer); the project field and both menus keep long names and paths
-   on one ellipsized line inside the dialog. */
-.handling-start-foot {
-  align-items: center;
-}
-.handling-chip-host {
-  min-width: 0;
-  margin-inline-end: auto;
-}
-.handling-chip {
-  --btn-bg: transparent;
-  --btn-line: transparent;
-  --btn-fg: var(--text-secondary);
-  --btn-hover: var(--surface-selected);
+.handling-split {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  min-height: var(--control-h-sm);
-  padding: 2px 8px;
-  font-size: var(--fs-caption);
 }
-.handling-chip span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.handling-split .ai-dispose:not(:last-child) {
+  border-radius: var(--r-sm) 0 0 var(--r-sm);
 }
-.handling-chip small {
-  flex: none;
-  color: var(--text-secondary);
+.handling-split .ai-dispose + .ai-dispose {
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  border-left-color: var(--hairline-strong);
+  padding-inline: var(--sp-2);
 }
-.handling-chip .icon,
+.handling-split .ai-dispose + .ai-dispose .icon,
 .handling-select .icon {
   flex: none;
   margin: 0;
@@ -128,6 +107,10 @@
   height: 12px;
 }
 .handling-select {
+  --btn-bg: var(--surface-raised);
+  --btn-line: var(--hairline);
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -171,9 +154,6 @@
 #handling-project-note.error-text {
   color: var(--red-fg);
 }
-.handling-prompt pre {
-  white-space: pre-wrap;
-}
 .handling-menu {
   position: fixed;
   z-index: 40;
@@ -197,11 +177,7 @@
 .handling-menu-list > .helper {
   margin: 8px;
 }
-.handling-menu-group {
-  padding: 8px 8px 2px;
-  color: var(--text-secondary);
-  font-size: var(--fs-caption);
-}
+.handling-menu [role='menuitem'],
 .handling-menu [role='option'] {
   --btn-bg: transparent;
   --btn-line: transparent;
@@ -218,31 +194,6 @@
   margin: 0;
   color: var(--accent);
 }
-.handling-menu-efforts {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 4px 2px;
-  border-top: 1px solid var(--border);
-  color: var(--text-secondary);
-  font-size: var(--fs-caption);
-}
-.handling-menu-efforts span {
-  margin-inline-end: 4px;
-}
-.handling-menu-efforts button {
-  min-height: var(--control-h-sm);
-  padding: 2px 8px;
-  font-size: var(--fs-caption);
-}
-.handling-menu-efforts button[aria-pressed='true'] {
-  --btn-bg: var(--accent);
-  --btn-fg: var(--on-accent);
-  --btn-hover: var(--accent);
-  --btn-fg-hover: var(--on-accent);
-}
 .handling-note {
   display: flex;
   flex-wrap: wrap;
@@ -252,4 +203,174 @@
 }
 .handling-note .error-text {
   color: var(--red-fg);
+}
+.precheck-heading, .precheck-plan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.precheck-heading h2 {
+  margin: 0;
+}
+#precheck-status {
+  margin-right: auto;
+}
+#precheck-status.listening {
+  color: var(--green-fg);
+}
+#precheck-label.listening {
+  color: var(--accent);
+}
+.dialog:has(#handling-instructions) #modal-error:empty {
+  display: none;
+}
+#precheck-options:disabled .handling-select {
+  opacity: 1;
+  cursor: default;
+  --btn-bg: var(--surface-raised);
+}
+#precheck-options:disabled .handling-select .icon {
+  display: none;
+}
+#precheck-options {
+  border: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+.handling-fields {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+h2 + .handling-fields, #precheck-options > :first-child {
+  margin-top: var(--sp-4);
+}
+.handling-fields > label, .precheck-focus > span, label.precheck-plan > span:first-child {
+  flex: 0 0 4em;
+  margin-right: var(--sp-2);
+  color: var(--text-secondary);
+}
+#handling-models {
+  display: contents;
+}
+#handling-agent {
+  flex: 1.2;
+}
+#handling-model {
+  flex: 2;
+}
+#handling-effort {
+  flex: .7;
+}
+.precheck-focus {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: var(--sp-4) 0 var(--sp-3);
+}
+.precheck-focus > span {
+  margin-right: var(--sp-3);
+}
+.precheck-focus label {
+  background: var(--surface-raised);
+  border-radius: var(--r-sm);
+}
+.precheck-focus label:hover {
+  background: var(--surface-selected);
+}
+.precheck-focus input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.precheck-focus label span {
+  display: block;
+  padding: var(--sp-1) var(--sp-3);
+  color: var(--text-secondary);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.precheck-focus :checked + span {
+  background: var(--blue-bg);
+  color: var(--blue-fg);
+}
+.precheck-focus :focus-visible + span {
+  outline: thin solid var(--accent);
+}
+.precheck-plan {
+  min-height: var(--control-h);
+  margin-block: var(--sp-2);
+}
+.precheck-plan > .helper {
+  margin: 0 auto 0 0;
+}
+#precheck-daily {
+  appearance: none;
+  cursor: pointer;
+  width: var(--control-h);
+  height: var(--sp-4);
+  border-radius: var(--r-pill);
+  background: var(--line-hover);
+  padding: 0;
+  border: 0;
+}
+#precheck-daily::before {
+  content: '';
+  display: block;
+  margin: var(--sp-1);
+  width: var(--sp-2);
+  height: var(--sp-2);
+  border-radius: 50%;
+  background: var(--text);
+}
+#precheck-daily:checked {
+  background: var(--accent);
+}
+#precheck-daily:checked::before {
+  margin-left: var(--sp-5);
+  background: var(--on-accent);
+}
+#precheck-options details {
+  color: var(--text-secondary);
+  margin-top: var(--sp-2);
+  padding-block: var(--sp-1);
+}
+#precheck-options details > :not(summary) {
+  margin-top: var(--sp-2);
+}
+.handling-fields:has(textarea) {
+  align-items: baseline;
+}
+#handling-instructions {
+  min-height: calc(2 * var(--control-h) + var(--sp-4));
+}
+#handling-text {
+  max-height: 30vh;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  margin: var(--sp-2) 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-raised);
+  font: inherit;
+}
+.handling-foot {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: thin solid var(--line);
+  flex-wrap: wrap;
+}
+.handling-foot .quiet {
+  padding-inline: var(--sp-1);
+}
+.handling-foot [aria-expanded='true'] {
+  color: var(--accent);
+}
+.handling-foot [data-action='close'] {
+  margin-left: auto;
 }

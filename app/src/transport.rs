@@ -75,26 +75,42 @@ pub fn probe(root: &Path) -> Result<Option<Route>, String> {
         }
         Err(e) => return Err(format!("无法探测后台：{e}")),
     };
-    success(exchange(&route, stream, "backend.status", json!({}))?)?;
+    success(exchange(&route, stream, "backend.status", json!({}), None)?)?;
     Ok(Some(route))
 }
 
-pub fn call(route: &Route, method: &str, params: Value) -> Result<Value, String> {
+pub fn call(route: &Route, method: &str, params: Value, client: Option<&str>) -> Result<Value, String> {
     let stream =
         TcpStream::connect_timeout(&route.address, Duration::from_secs(2)).map_err(|e| format!("无法连接后台：{e}"))?;
-    exchange(route, stream, method, params)
+    exchange(route, stream, method, params, client)
 }
 
-pub fn exchange(route: &Route, mut stream: TcpStream, method: &str, params: Value) -> Result<Value, String> {
+pub fn exchange(
+    route: &Route,
+    mut stream: TcpStream,
+    method: &str,
+    params: Value,
+    client: Option<&str>,
+) -> Result<Value, String> {
     let id = uuid::Uuid::new_v4().to_string();
-    let request = json!({"protocol":PROTOCOL,"token":route.token,"id":id,"method":method,"params":params});
+    let mut request = json!({"protocol":PROTOCOL,"token":route.token,"id":id,"method":method,"params":params});
+    if let Some(client) = client {
+        request["client_id"] = json!(client);
+    }
     let mut bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > REQUEST_LIMIT {
         return Err("请求超过 8 MiB，请缩小输入".into());
     }
     stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-    let timeout = if method == "backend.status" { 5 } else { 1900 };
-    stream.set_read_timeout(Some(Duration::from_secs(timeout))).map_err(|e| e.to_string())?;
+    let timeout = match method {
+        "events_wait" => match params["timeout_sec"].as_u64().unwrap_or(30) {
+            0 => None,
+            n => Some(n.saturating_add(10)),
+        },
+        "backend.status" => Some(5),
+        _ => Some(1900),
+    };
+    stream.set_read_timeout(timeout.map(Duration::from_secs)).map_err(|e| e.to_string())?;
     // Once any request bytes have been sent, never reconnect/replay a mutation.
     bytes.push(b'\n');
     stream.write_all(&bytes).map_err(|e| format!("请求 {id} 发送中断，结果可能未知；请查询状态，不要直接重发：{e}"))?;

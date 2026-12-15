@@ -116,6 +116,15 @@ pub(crate) fn upsert(conn: &Connection, m: &Message) -> Result<Change> {
     (row["content_hash"], row["payload"]) = (json!(hash), json!(Value::Object(payload).to_string()));
     rows::put(conn, "messages", "id", &row)?;
     if old.as_ref().map(|o| &o.images) != Some(&m.images) {
+        if m.images.iter().any(|image| old.as_ref().is_none_or(|o| !o.images.iter().any(|p| p.id == image.id))) {
+            let mut stmt = conn.prepare_cached("SELECT DISTINCT t.id,t.updated FROM tasks t
+                JOIN task_evidence e ON e.task_id=t.id WHERE e.message_id=?1")?;
+            let mut rows = stmt.query([&m.id])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                super::events::insert(conn, now, "evidence_added", &id, row.get(1)?, &["message.images"], &json!({}))?;
+            }
+        }
         conn.execute("DELETE FROM message_images WHERE message_id = ?1", [&m.id])?;
         conn.execute(
             "INSERT INTO message_images (message_id, idx, image_id, path) \

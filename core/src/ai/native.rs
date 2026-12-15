@@ -1,4 +1,4 @@
-//! Native model rounds (DSH) on the shared SS tool loop: the OpenAI-style
+//! Native ACP model rounds on the shared SS tool loop: the OpenAI-style
 //! conversation is carried as one plain text frame per round ([`frame`]),
 //! answered with the `{tool_call, result}` envelope ([`envelope`]); the loop
 //! owns the conversation, tool validation and budgets.

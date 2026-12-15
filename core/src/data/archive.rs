@@ -709,11 +709,11 @@ impl Db {
         result: Value,
         at: i64,
     ) -> Result<std::result::Result<Value, String>> {
-        self.write(move |tx| commit(tx, &batch, &result, at)).await
+        self.write(move |tx| crate::events::with_actor("ai_job", || commit(tx, &batch, &result, at))).await
     }
 
     pub async fn commit_archive_without_ai(&self, batch: Batch, at: i64) -> Result<Value> {
-        self.write(move |tx| commit_without_ai(tx, &batch, at)).await
+        self.write(move |tx| crate::events::with_actor("system", || commit_without_ai(tx, &batch, at))).await
     }
 
     pub async fn prepare_report(&self, job: ReportJob, at: i64, details: u32, results: u32) -> Result<Value> {

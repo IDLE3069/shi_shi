@@ -66,3 +66,43 @@ fn commands_select_the_console_and_options_the_desktop() {
     assert!(!r(&[]) && !r(&["--background", "--root", "R"]) && !r(&["--plugin-worker"]));
     assert!(!r(&["--apply-update", "plan"]) && !r(&["--root", "tasks"]));
 }
+
+#[test]
+fn wait_parses_schedule_exclusion_and_stop_outside_work_hours() {
+    let o = parse(
+        ["wait", "--ignore-schedule", "sched-a", "--ignore-schedule", "sched-b", "--stop-outside-work-hours"]
+            .map(str::to_owned),
+    )
+    .unwrap();
+    assert_eq!(o.wait["ignore_schedule"], json!(["sched-a", "sched-b"]));
+    assert_eq!(o.wait["stop_outside_work_hours"], json!(true));
+}
+
+#[test]
+fn tasks_section_builds_edit_payload_and_validates_inputs() {
+    let o =
+        parse(["tasks", "section", "t1", "--key", "review", "--updated", "42", "--text", "结论"].map(str::to_owned))
+            .unwrap();
+    assert_eq!(
+        text_payload(&o, "t1", None).unwrap(),
+        json!({
+            "task": {"id": "t1", "updated": 42},
+            "changes": [{"field": "description", "op": "section", "key": "review", "value": "结论"}]
+        })
+    );
+    let write =
+        parse(["precheck", "write", "r", "t1", "--updated", "42", "--text", "预研"].map(str::to_owned)).unwrap();
+    assert_eq!(
+        text_payload(&write, "t1", Some("r")).unwrap(),
+        json!({"task_id":"t1","updated":42,"run_id":"r","ai_precheck":"预研"})
+    );
+    assert!(parse(["precheck", "write", "r", "t1", "--key", "review"].map(str::to_owned)).is_err());
+    let missing = parse(["tasks", "section", "t1", "--key", "k", "--updated", "1"].map(str::to_owned)).unwrap();
+    assert!(text_payload(&missing, "t1", None).is_err());
+    let both = parse(
+        ["tasks", "section", "t1", "--key", "k", "--updated", "1", "--text", "a", "--input", "b.md"].map(str::to_owned),
+    )
+    .unwrap();
+    assert!(text_payload(&both, "t1", None).is_err());
+    assert!(parse(["tasks", "section", "t1", "--updated", "not-a-number"].map(str::to_owned)).is_err());
+}

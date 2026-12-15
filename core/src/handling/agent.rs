@@ -33,11 +33,63 @@ pub trait Agent: Send {
 
 pub trait Backends: Send + Sync {
     fn agent(&self, c: &Connection, root: &Path) -> Result<Box<dyn Agent>>;
-    /// The local projects of one client driver (`codex` or `dsh`).
+    /// The local projects offered by the selected desktop client.
     fn projects(&self, driver: &str) -> Result<Vec<Value>>;
     /// Bring the session up in the desktop app; DSH only raises its window.
     fn open(&self, c: &Connection, thread: &str) -> Result<()>;
+    fn opencode_desktop(&self) -> bool;
+    fn opencode(&self, c: &Connection, method: &str, path: &str, data: Value) -> Result<Value>;
     fn compose(&self, cwd: &Path, prompt: &str) -> Result<()>;
+}
+
+fn draft_url(cwd: &Path, prompt: &str) -> String {
+    format!("codex://threads/new?path={}&prompt={}", encode(&cwd.to_string_lossy()), encode(prompt))
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// OpenCode's desktop deep link accepts only absolute paths on a local drive.
+pub(super) fn opencode_local_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && match path.components().next() {
+            Some(Component::Prefix(p)) => matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+            _ => !cfg!(windows),
+        }
+}
+
+fn opencode_projects(db: &Path) -> Result<Vec<Value>> {
+    if !db.try_exists()? {
+        return Ok(vec![]);
+    }
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, NULLIF(name, ''), worktree FROM project WHERE time_archived IS NULL ORDER BY time_active DESC, id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut seen = std::collections::HashSet::new();
+    let mut projects = Vec::new();
+    while let Some(row) = rows.next()? {
+        let cwd: String = row.get(2)?;
+        let path = Path::new(&cwd);
+        if opencode_local_path(path)
+            && seen.insert(cwd.replace('\\', "/").trim_end_matches('/').to_lowercase())
+            && path.is_dir()
+        {
+            let id: String = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            let name = name.as_deref().unwrap_or_else(|| path.file_name().and_then(|s| s.to_str()).unwrap_or(&cwd));
+            projects.push(json!({"id": format!("opencode:{id}"), "name": name, "cwd": cwd}));
+        }
+    }
+    Ok(projects)
 }
 
 pub struct Native;
@@ -47,8 +99,34 @@ impl Backends for Native {
         Ok(Box::new(Dsh { connection: c.clone(), root: root.into() }))
     }
 
+    fn opencode_desktop(&self) -> bool {
+        crate::ai::connections::windows::opencode_desktop().is_some()
+    }
+
+    fn opencode(&self, c: &Connection, method: &str, path: &str, data: Value) -> Result<Value> {
+        // Use the desktop CLI for batch launchers: --data needs literal JSON quotes.
+        let exe = |s: &str| Path::new(s).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let found = crate::ai::connections::detect_opencode(if exe(&c.executable) { &c.executable } else { "" });
+        let path_to_cli =
+            found["candidates"][0]["path"].as_str().filter(|p| exe(p)).ok_or("请选择OpenCode CLI可执行文件")?;
+        let mut cmd = std::process::Command::new(path_to_cli);
+        cmd.args(["api", method, path]);
+        if !data.is_null() {
+            cmd.arg("--data").arg(data.to_string());
+        }
+        let (out, _) = crate::process::run(cmd, None, RPC)?;
+        if method == "delete" {
+            return Ok(Value::Null);
+        }
+        let mut response: Value = serde_json::from_str(&out)?;
+        Ok(response["data"].take())
+    }
+
     fn compose(&self, cwd: &Path, prompt: &str) -> Result<()> {
-        crate::ai::codex::compose(cwd, prompt)
+        if crate::process::shell_open(&draft_url(cwd, prompt)) {
+            return Ok(());
+        }
+        Err(Error::new("无法打开Codex，请确认已安装Codex桌面端"))
     }
 
     fn projects(&self, driver: &str) -> Result<Vec<Value>> {
@@ -57,6 +135,21 @@ impl Backends for Native {
                 let Ok(home) = ai_dsh::home() else { return Ok(Vec::new()) };
                 shishi_acp::workspace::projects(&home).map_err(Error::new)
             }
+            "opencode" => {
+                let file = PathBuf::from(std::env::var_os("OPENCODE_DB").unwrap_or_else(|| "opencode.db".into()));
+                if file == Path::new(":memory:") {
+                    return Ok(vec![]);
+                }
+                if file.is_absolute() {
+                    return opencode_projects(&file);
+                }
+                let data = std::env::var_os("XDG_DATA_HOME")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
+                    .ok_or_else(|| Error::new("无法定位OpenCode数据目录"))?;
+                opencode_projects(&data.join("opencode").join(file))
+            }
             _ => crate::ai::codex::projects().map_err(Error),
         }
     }
@@ -64,6 +157,7 @@ impl Backends for Native {
     fn open(&self, c: &Connection, thread: &str) -> Result<()> {
         match c.driver.as_str() {
             "codex" => crate::ai::codex::open_session(thread),
+            "opencode" => crate::ai::connections::open_opencode_session(thread),
             "dsh" if crate::process::shell_open("dsh://open") => Ok(()),
             "dsh" => Err("无法唤起 DSH，请手动打开".into()),
             _ => Err(crate::ai::provider::unsupported(c)),

@@ -165,6 +165,7 @@ pub struct AnalysisSpec {
     pub app_exe: PathBuf,
     pub model: Option<(String, String)>,
     pub effort: Option<String>,
+    pub required_mode: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -218,14 +219,21 @@ pub fn run(
             .filter(|d| !d.is_zero())
             .ok_or_else(|| ClientError::Timeout("analysis".into()))
     };
-    let session = client.new_session(&spec.workdir, std::slice::from_ref(&prepared.server), remaining()?)?.session_id;
-    if let Some((provider, model)) = &spec.model {
-        client.select_model(&session, provider, model, remaining()?)?;
-    }
-    if let Some(effort) = &spec.effort {
-        client.select_effort(&session, effort, remaining()?)?;
-    }
+    let info = client.new_session(&spec.workdir, std::slice::from_ref(&prepared.server), remaining()?)?;
+    let session = info.session_id;
     let outcome = (|| {
+        if spec
+            .required_mode
+            .is_some_and(|mode| !info.config_options.iter().any(|o| o.id == "mode" && o.current_value == mode))
+        {
+            return Err(ClientError::Unsupported("OpenCode未加载拾事受限代理，请检查OpenCode版本和配置".into()).into());
+        }
+        if let Some((provider, model)) = &spec.model {
+            client.select_model(&session, provider, model, remaining()?)?;
+        }
+        if let Some(effort) = &spec.effort {
+            client.select_effort(&session, effort, remaining()?)?;
+        }
         let prompt = client.prompt(&session, &spec.prompt, &spec.images, remaining()?, on_event)?;
         if matches!(prompt.stop_reason.as_str(), "cancelled" | "refusal") {
             return Err(AnalysisError::Stopped(prompt.stop_reason));

@@ -128,7 +128,7 @@ fn handle_request(
             }
             let session_id = format!("mock-session-{}", SESSION_SEQ.fetch_add(1, Ordering::SeqCst));
             let session = Session {
-                model: "[\"mock\",\"mock-model\"]".into(),
+                model: if scenario == "opencode" { "fixture/group/unit" } else { r#"["mock","mock-model"]"# }.into(),
                 effort: "low".into(),
                 mcp_servers: params.get("mcpServers").cloned().unwrap_or(json!([])),
             };
@@ -172,12 +172,12 @@ fn handle_request(
                 return;
             };
             if config_id == "model" {
-                if value != "[\"mock\",\"mock-model\"]" && value != "[\"mock\",\"other-model\"]" {
+                if ![r#"["mock","mock-model"]"#, r#"["mock","other-model"]"#, "fixture/group/unit"].contains(&value) {
                     send_error(out, &id, -32602, "unknown model option");
                     return;
                 }
                 session.model = value.to_string();
-            } else if config_id == "reasoning_effort" {
+            } else if config_id == if scenario == "opencode" { "effort" } else { "reasoning_effort" } {
                 if !["", "low", "high"].contains(&value) {
                     send_error(out, &id, -32602, "unknown reasoning effort");
                     return;
@@ -235,7 +235,7 @@ fn run_prompt(
     if scenario == "job" {
         spawn_grandchild();
     }
-    if scenario == "submit" || scenario == "submit-cancel" {
+    if matches!(scenario, "submit" | "submit-cancel" | "opencode") {
         call_submit_mcp(session);
     }
     if scenario == "permission" {
@@ -390,6 +390,11 @@ fn config_options(session: &Session) -> Value {
             ]
         }
     ]);
+    if session.model == "fixture/group/unit" {
+        options[0]["options"] = json!([{"value":session.model,"name":"Unit"}]);
+        options[1]["id"] = json!("effort");
+        options.as_array_mut().unwrap().push(json!({"id":"mode","currentValue":"shishi-analysis","options":[]}));
+    }
     if session.model == r#"["mock","other-model"]"# {
         options[1]["options"].as_array_mut().unwrap().retain(|choice| choice["value"] != "low");
     }

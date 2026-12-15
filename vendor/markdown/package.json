@@ -1,0 +1,19 @@
+{
+  "name": "shishi-markdown",
+  "private": true,
+  "scripts": {
+    "build": "esbuild index.js --bundle --minify --charset=utf8 --legal-comments=none --target=chrome100 --global-name=PM --outfile=../../assets/ui/vendor/prosemirror.js"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "prosemirror-commands": "1.7.2",
+    "prosemirror-history": "1.5.3",
+    "prosemirror-inputrules": "1.7.0",
+    "prosemirror-keymap": "1.2.3",
+    "prosemirror-markdown": "1.14.1",
+    "prosemirror-model": "1.25.13",
+    "prosemirror-schema-list": "1.6.1",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.44.3"
+  }
+}

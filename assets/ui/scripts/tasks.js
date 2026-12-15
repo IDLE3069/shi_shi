@@ -164,7 +164,7 @@ function render(nextKey) {
   const scanBusy = !!(scanPending || state.busy),
     scanAndAnalyzeBusy = scanBusy || !!state.ai_busy;
   const actions = {
-    tasks: `<button class="icon-button" aria-label="刷新并分析" title="读取并分析消息；手动操作不受工作时段限制" data-action="scan" aria-busy="${scanAndAnalyzeBusy}" ${scanAndAnalyzeBusy ? 'disabled' : ''}><span class="refresh-glyph ${scanAndAnalyzeBusy ? 'rotating' : ''}">${icon('refresh')}</span></button><button class="primary" data-action="new">${icon('add')}新建事项</button>`,
+    tasks: `<button class="quiet" data-handle="precheck"><span id="precheck-label">常驻预研</span>${icon('chevron')}</button><button class="icon-button" aria-label="刷新并分析" title="读取并分析消息；手动操作不受工作时段限制" data-action="scan" aria-busy="${scanAndAnalyzeBusy}" ${scanAndAnalyzeBusy ? 'disabled' : ''}><span class="refresh-glyph ${scanAndAnalyzeBusy ? 'rotating' : ''}">${icon('refresh')}</span></button><button class="primary" data-action="new">${icon('add')}新建事项</button>`,
     schedules: '<button class="primary" data-action="new-schedule">＋ 新建定时事项</button>',
     inbox: `<button data-action="refresh-messages" title="读取新增消息" aria-busy="${scanBusy}" ${scanBusy ? 'disabled' : ''}>刷新</button><button data-action="analyze">分析待处理消息</button>`,
     reports: '<button class="primary" data-action="new-report">生成报表</button>',
@@ -178,6 +178,7 @@ function render(nextKey) {
       '<span id="settings-save-status" role="status"><span data-settings-save-message>更改后自动保存</span><button type="button" data-settings-retry hidden>重试</button></span>',
   };
   setHtml('#top-actions', actions[page] ?? '<button data-action="open-data">打开数据目录</button>');
+  if (page === 'tasks') syncPrecheck(state.precheck);
   const renderers = {
     tasks: renderTasks,
     schedules: renderSchedules,
@@ -240,7 +241,7 @@ function taskQuickViewMatches(t, view = quickView, at = Date.now()) {
 function taskSearchMatches(t, text = query) {
   return (
     !text ||
-    [t.title, t.description, t.blocker, t.number == null ? '' : `#${t.number}`]
+    [t.title, t.description, t.ai_precheck, t.blocker, t.number == null ? '' : `#${t.number}`]
       .join(' ')
       .toLowerCase()
       .includes(text.toLowerCase())
@@ -577,9 +578,12 @@ async function renderDetail(options) {
     );
     return;
   }
+  const precheck = t.ai_precheck
+    ? `<div class="md-body md-precheck"><h3 class="md-precheck-title">${icon('prompts')}AI预研</h3>${taskMarkdown(t.ai_precheck)}</div>`
+    : '';
   setHtml(
     '#task-detail',
-    `<div class="row">${extraTagBadges(t)}${statusBadge(t)}</div><h2><span class="detail-task-number">#${esc(t.number)}</span>${esc(t.title)}</h2><div class="task-times"><span>生成于 ${esc(t.created ? date(t.created) : '未记录')}${taskOrigins[t.origin] ? ` · ${taskOrigins[t.origin]}` : ''}</span><span>上次变更 ${esc(t.updated ? date(t.updated) : '未记录')}</span></div>${t.reason ? `<div class="reason">${esc(t.reason)}</div>` : ''}<div class="detail-actions"><button class="ai-dispose" data-handle="start" data-task-id="${esc(t.id)}"><span class="ai-mark">${icon('prompts')}</span>${handlingButton(t.id)}</button>${taskStatusActions(t)}<button data-action="edit">编辑</button><button data-action="merge">合并</button>${t.has_tool_calls ? `<button data-tool-run-history="${esc(t.id)}">工具调用记录</button>` : ''}</div>${taskFocus(t) === '延后处理' ? `<div class="deferred-note">${esc(taskDeferralTime(t.deferred_until))} 恢复；${t.resume_processing ? '到期恢复处理中，可提前开始。' : '可随时开始处理。'}</div>` : ''}${t.schedule_id ? `<div class="helper">定时事项 · ${esc(t.scheduled_for)} 生成</div>` : ''}${t.blocker?.trim() ? `<div class="block">有阻塞 · ${esc(t.blocker)}${t.waiting_for?.trim() ? `<div class="muted">等待 ${esc(t.waiting_for)}</div>` : ''}</div>` : ''}${t.waiting_for?.trim() && !t.blocker?.trim() ? `<div class="waiting-note">等待 ${esc(t.waiting_for)} 的回复或处理结果</div>` : ''}${t.archive_note ? `<section class="archive-note"><h3>归档备注</h3><div class="description">${esc(t.archive_note)}</div><div class="helper">${esc(date(t.archived_at))} · 会作为后续汇总与建议的参考</div></section>` : ''}${t.description ? `<section class="detail-panel task-description"><h3>事项描述</h3><div class="description">${esc(t.description)}</div></section>` : ''}${t.due ? `<section><h3>截止时间</h3>${esc(dueLabel(t))}<div class="helper">后续对话有明确新证据时可自动更新期限</div></section>` : ''}${handlingNote(t)}${taskRecordButtons(t)}`,
+    `<div class="row">${extraTagBadges(t)}${statusBadge(t)}</div><h2><span class="detail-task-number">#${esc(t.number)}</span>${esc(t.title)}</h2><div class="task-times"><span>生成于 ${esc(t.created ? date(t.created) : '未记录')}${taskOrigins[t.origin] ? ` · ${taskOrigins[t.origin]}` : ''}</span><span>上次变更 ${esc(t.updated ? date(t.updated) : '未记录')}</span></div>${t.reason ? `<div class="reason">${esc(t.reason)}</div>` : ''}<div class="detail-actions">${handlingButton(t.id)}${taskStatusActions(t)}<button data-action="edit">编辑</button><button data-action="merge">合并</button>${t.has_tool_calls ? `<button data-tool-run-history="${esc(t.id)}">工具调用记录</button>` : ''}</div>${taskFocus(t) === '延后处理' ? `<div class="deferred-note">${esc(taskDeferralTime(t.deferred_until))} 恢复；${t.resume_processing ? '到期恢复处理中，可提前开始。' : '可随时开始处理。'}</div>` : ''}${t.schedule_id ? `<div class="helper">定时事项 · ${esc(t.scheduled_for)} 生成</div>` : ''}${t.blocker?.trim() ? `<div class="block">有阻塞 · ${esc(t.blocker)}${t.waiting_for?.trim() ? `<div class="muted">等待 ${esc(t.waiting_for)}</div>` : ''}</div>` : ''}${t.waiting_for?.trim() && !t.blocker?.trim() ? `<div class="waiting-note">等待 ${esc(t.waiting_for)} 的回复或处理结果</div>` : ''}${t.archive_note ? `<section class="archive-note"><h3>归档备注</h3><div class="description">${esc(t.archive_note)}</div><div class="helper">${esc(date(t.archived_at))} · 会作为后续汇总与建议的参考</div></section>` : ''}${t.description || precheck ? `<section class="detail-panel task-description">${t.description ? `<h3>事项描述</h3>${taskMarkdown(t.description)}` : ''}${precheck}</section>` : ''}${t.due ? `<section><h3>截止时间</h3>${esc(dueLabel(t))}<div class="helper">后续对话有明确新证据时可自动更新期限</div></section>` : ''}${handlingNote(t)}${taskRecordButtons(t)}`,
     options,
   );
   const statusMenu = $('[data-task-status].is-open');

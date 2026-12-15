@@ -1,6 +1,7 @@
 //! The console client (`shishi.exe <command>`) and the discovery it reads
 //! from the owner. The client never opens the business database: it sends
 //! each request to the running owner, which uses the page's dispatcher.
+mod wait;
 use crate::transport as wire;
 use serde_json::{json, Value};
 use std::{
@@ -22,6 +23,8 @@ pub fn methods() -> Value {
     json!({"protocol_version":1,"methods":names,"gui_only":["pick"],"native_progress_window":["storage_change"],
         "examples":{
             "tasks_query":{"focus":"待处理","limit":20,"offset":0},
+            "events_query":{"after":0,"limit":50},
+            "events_wait":{"after":0,"events":["created","reopened"],"timeout_sec":30,"debounce_ms":4000},
             "ai_accuracy":{"days":30},
             "task_get":{"id":"<task-id>"},
             "edit_create":{"method":"edit","params":{"task":{"title":"示例事项","status":"待处理"}}},
@@ -30,7 +33,7 @@ pub fn methods() -> Value {
             "memory_save":{"kind":"temporary","expected":"<从 memory_read 读取的整数>","text":"内容"},
             "ai_job_start":{"method":"analyze","params":{}},
             "ai_job_result":{"job_id":"<job-id>"}},
-        "notes":["所有变更复用图形界面的业务校验与保存；事项修改必须携带读取到的 updated，记忆保存必须携带 revision 作为 expected。","查询长操作的 job_id 不会重复提交。后台重启后查不到的操作，请核对当前数据和日志，不自动重发。","CLI 的文件输入使用 --input 或 --params；业务方法的参数与客户端 IPC 一致。"]})
+        "notes":["所有变更复用图形界面的业务校验与保存；事项修改必须携带读取到的 updated，记忆保存必须携带 revision 作为 expected。","读取配置请调用 state，局部修改设置请调用 settings_patch；config 仅用于全量保存完整配置对象。","查询长操作的 job_id 不会重复提交。后台重启后查不到的操作，请核对当前数据和日志，不自动重发。","CLI 的文件输入使用 --input 或 --params；业务方法的参数与客户端 IPC 一致。"]})
 }
 
 /// The CLI skill followed by this program's path and `--root`.
@@ -41,7 +44,7 @@ pub fn skill(root: &Path) -> Value {
     json!({"text":format!("{}\n\n## 当前实例的 CLI\n\n以下路径和根目录对应当前打开的拾事。后续命令沿用此入口和 `--root`，将 `--help` 替换为业务命令。\n\n```powershell\n& '{}' --root '{}' --help\n```\n", include_str!("../../docs/skills/shishi-cli/SKILL.md"), path, root)})
 }
 
-const HELP: &str = "拾事 CLI\n\nshishi.exe backend start|status|stop [--force]\nshishi.exe ui open|close [--force]\nshishi.exe methods\nshishi.exe tasks list [--params JSON]\nshishi.exe tasks get <事项ID>\nshishi.exe handling brief <处置ID>\nshishi.exe memory read\nshishi.exe memory save --input <JSON文件>\nshishi.exe call <页面业务方法> [--params JSON | --input <JSON文件或->]\nshishi.exe job <操作编号>\n\n全局：--root <安装/隔离目录>，--version，--help\n普通命令自动启动并保持后台；backend stop 释放 CLI 常驻标识。\nhandling brief 输出 UTF-8 原文，其余命令输出 JSON；--input - 从标准输入读取 JSON，避免命令行转义。\n长操作可用 call ai_job_start 提交，再用 job 查询，不重复提交。\n退出默认保留另一端，只有 --force 或明确回答 y 才同时关闭。\n不带命令启动图形界面。";
+const HELP: &str = "拾事 CLI\n\nshishi.exe backend start|status|stop [--force]\nshishi.exe ui open|close [--force]\nshishi.exe methods\nshishi.exe wait [--precheck <预研编号>] [--cursor 名称] [--after 序号] [--include-existing] [--events 列表] [--focus 列表] [--ignore-client ID] [--ignore-actor 角色] [--only-actor 角色] [--ignore-schedule ID] [--work-hours-only] [--stop-outside-work-hours] [--debounce 秒] [--max-debounce 秒] [--timeout 秒] [--limit 数量] [--no-task-snapshot]\nshishi.exe tasks list [--params JSON]\nshishi.exe tasks get <事项ID>\nshishi.exe tasks section <事项ID> --key <名称> --updated <版本> (--text <文本> | --input <文本文件或->)\nshishi.exe handling brief <处置ID>\nshishi.exe precheck begin|brief <启动编号>|daily <计划编号>\nshishi.exe precheck write <预研编号> <事项ID> --updated <版本> (--text <文本> | --input <文本文件或->)\nshishi.exe memory read\nshishi.exe memory save --input <JSON文件>\nshishi.exe call <页面业务方法> [--params JSON | --input <JSON文件或->]\nshishi.exe job <操作编号>\n\n全局：--root <安装/隔离目录>，--client-id <调用方ID>（默认读取SHISHI_CLIENT_ID），--version，--help\n普通命令自动启动并保持后台；backend stop 释放 CLI 常驻标识。\nhandling brief 和 precheck begin/brief/daily 输出 UTF-8 原文，其余命令输出 JSON；--input - 从标准输入读取内容，避免命令行转义。\n长操作可用 call ai_job_start 提交，再用 job 查询，不重复提交。\n退出默认保留另一端，只有 --force 或明确回答 y 才同时关闭。\n不带命令启动图形界面。";
 
 /// Options of the desktop and helper modes that take a value.
 const DESKTOP_VALUES: [&str; 5] = ["--root", "--ui-dir", "--analysis-submit-mcp", "--apply-update", "--data-transfer"];
@@ -112,6 +115,12 @@ struct Options {
     params: Option<String>,
     force: bool,
     no_jobs: bool,
+    client: Option<String>,
+    cursor: Option<String>,
+    wait: serde_json::Map<String, Value>,
+    key: Option<String>,
+    updated: Option<i64>,
+    text: Option<String>,
     words: Vec<String>,
 }
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -119,6 +128,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--client-id" => o.client = Some(args.next().ok_or("--client-id 缺少标识")?),
             "--root" => o.root = Some(PathBuf::from(args.next().ok_or("--root 缺少路径")?)),
             "--input" => o.input = Some(args.next().ok_or("--input 缺少文件路径或 -")?),
             "--params" => o.params = Some(args.next().ok_or("--params 缺少 JSON")?),
@@ -126,9 +136,27 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--no-background-jobs" => o.no_jobs = true,
             "--help" | "-h" => o.words = vec!["help".into()],
             "--version" | "-V" => o.words = vec!["version".into()],
+            flag if flag.starts_with('-') && o.words == ["wait"] => wait::option(&mut o, flag, &mut args)?,
+            flag if flag.starts_with('-')
+                && o.words.get(..2).is_some_and(|w| w == ["tasks", "section"] || w == ["precheck", "write"]) =>
+            {
+                match flag {
+                    "--key" if o.words[0] == "tasks" => o.key = Some(args.next().ok_or("--key 缺少区块名称")?),
+                    "--updated" => {
+                        let raw = args.next().ok_or("--updated 缺少版本号")?;
+                        o.updated = Some(raw.parse().map_err(|_| "--updated 需要整数版本号")?);
+                    }
+                    "--text" => o.text = Some(args.next().ok_or("--text 缺少正文内容")?),
+                    _ => return Err(format!("未知选项：{flag}")),
+                }
+            }
             flag if flag.starts_with('-') => return Err(format!("未知选项：{flag}")),
             _ => o.words.push(arg),
         }
+    }
+    o.client = o.client.or_else(|| std::env::var("SHISHI_CLIENT_ID").ok());
+    if o.client.as_ref().is_some_and(|s| !shishi_core::events::valid_client(s)) {
+        return Err("client_id无效".into());
     }
     if o.input.is_some() && o.params.is_some() {
         return Err("--input 和 --params 只能使用一个".into());
@@ -138,28 +166,54 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     }
     Ok(o)
 }
-fn payload(o: &Options) -> Result<Value, String> {
-    let raw = match o.input.as_deref() {
-        Some(path) => {
-            let input: Box<dyn Read> = match path {
-                "-" => Box::new(std::io::stdin()),
-                path => Box::new(fs::File::open(path).map_err(|e| format!("无法读取输入文件：{e}"))?),
-            };
-            let mut raw = String::new();
-            input.take(wire::REQUEST_LIMIT + 1).read_to_string(&mut raw).map_err(|e| format!("无法读取输入：{e}"))?;
-            raw
-        }
-        None => o.params.clone().unwrap_or_else(|| "{}".into()),
+fn read_input(path: &str) -> Result<String, String> {
+    let input: Box<dyn Read> = match path {
+        "-" => Box::new(std::io::stdin()),
+        path => Box::new(fs::File::open(path).map_err(|e| format!("无法读取输入文件：{e}"))?),
     };
+    let mut raw = String::new();
+    input.take(wire::REQUEST_LIMIT + 1).read_to_string(&mut raw).map_err(|e| format!("无法读取输入：{e}"))?;
     if raw.len() as u64 > wire::REQUEST_LIMIT {
         return Err("输入超过 8 MiB".into());
     }
-    let p: Value =
-        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| format!("输入不是有效 JSON：{e}"))?;
+    Ok(raw.trim_start_matches('\u{feff}').into())
+}
+fn payload(o: &Options) -> Result<Value, String> {
+    let raw = match o.input.as_deref() {
+        Some(path) => read_input(path)?,
+        None => {
+            let s = o.params.clone().unwrap_or_else(|| "{}".into());
+            if s.len() as u64 > wire::REQUEST_LIMIT {
+                return Err("输入超过 8 MiB".into());
+            }
+            s.trim_start_matches('\u{feff}').into()
+        }
+    };
+    let p: Value = serde_json::from_str(&raw).map_err(|e| format!("输入不是有效 JSON：{e}"))?;
     if !p.is_object() {
         return Err("参数必须是 JSON 对象".into());
     }
     Ok(p)
+}
+fn text_payload(o: &Options, id: &str, run: Option<&str>) -> Result<Value, String> {
+    if o.params.is_some() {
+        return Err("请使用 --updated 与 --text 或 --input".into());
+    }
+    let updated = o.updated.ok_or("缺少 --updated")?;
+    let text = match (o.text.as_deref(), o.input.as_deref()) {
+        (Some(_), Some(_)) => return Err("--text 和 --input 只能使用一个".into()),
+        (Some(t), None) => t.to_owned(),
+        (None, Some(path)) => read_input(path)?,
+        (None, None) => return Err("需要 --text 或 --input".into()),
+    };
+    if let Some(run) = run {
+        return Ok(json!({"run_id":run, "task_id":id, "updated":updated, "ai_precheck":text}));
+    }
+    let key = o.key.as_deref().ok_or("tasks section 缺少 --key")?;
+    Ok(json!({
+        "task": {"id": id, "updated": updated},
+        "changes": [{"field": "description", "op": "section", "key": key, "value": text}],
+    }))
 }
 #[cfg(windows)]
 mod spawn {
@@ -308,18 +362,25 @@ fn ensure(root: &Path, no_jobs: bool) -> Result<wire::Route, String> {
     }
     Err("后台尚未就绪，未提交业务操作".into())
 }
-fn run(o: Options) -> Result<Value, String> {
-    let w = o.words.iter().map(String::as_str).collect::<Vec<_>>();
-    let root = std::path::absolute(match &o.root {
+fn root(o: &Options) -> Result<PathBuf, String> {
+    std::path::absolute(match &o.root {
         Some(p) => p.clone(),
         None => std::env::current_exe().map_err(|e| e.to_string())?.parent().unwrap().to_path_buf(),
     })
-    .map_err(|e| e.to_string())?;
-    let mut p = payload(&o)?;
+    .map_err(|e| e.to_string())
+}
+fn run(o: Options) -> Result<Value, String> {
+    let w = o.words.iter().map(String::as_str).collect::<Vec<_>>();
+    let root = root(&o)?;
+    let mut p = match w.as_slice() {
+        ["tasks", "section", id] => text_payload(&o, id, None)?,
+        ["precheck", "write", run, id] => text_payload(&o, id, Some(run))?,
+        _ => payload(&o)?,
+    };
     let method = match w.as_slice() {
         ["backend", "status"] => {
             return match wire::probe(&root)? {
-                Some(r) => wire::success(wire::call(&r, "backend.status", json!({}))?),
+                Some(r) => wire::success(wire::call(&r, "backend.status", json!({}), o.client.as_deref())?),
                 None => Ok(json!({"running":false,"gui":false,"cli":false})),
             };
         }
@@ -333,11 +394,18 @@ fn run(o: Options) -> Result<Value, String> {
             p["id"] = json!(id);
             "task_get"
         }
-        ["handling", "brief", id] => {
+        ["tasks", "section", _] => "edit",
+        ["precheck", "write", _, _] => "precheck_write",
+        ["handling" | "precheck", "brief", id] | ["precheck", "daily", id] => {
             p["run_id"] = json!(id);
             p["thread_id"] = json!(std::env::var("CODEX_THREAD_ID").ok());
-            "handling_brief"
+            match (w[0], w[1]) {
+                ("handling", _) => "handling_brief",
+                (_, "daily") => "precheck_daily",
+                _ => "precheck_brief",
+            }
         }
+        ["precheck", "begin"] => "precheck_begin",
         ["memory", "read"] => "memory_read",
         ["memory", "save"] => "memory_save",
         ["job", id] => {
@@ -359,7 +427,7 @@ fn run(o: Options) -> Result<Value, String> {
     if stopping {
         p["force"] = json!(o.force);
     }
-    let mut result = wire::success(wire::call(&route, method, p)?)?;
+    let mut result = wire::success(wire::call(&route, method, p, o.client.as_deref())?)?;
     if stopping && result["closing"] != true {
         let other = if method == "backend.stop" { "图形端" } else { "CLI" };
         eprintln!("已退出当前端，{other}仍在使用后台。");
@@ -369,7 +437,7 @@ fn run(o: Options) -> Result<Value, String> {
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
             if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                result = wire::success(wire::call(&route, method, json!({"force":true}))?)?;
+                result = wire::success(wire::call(&route, method, json!({"force":true}), o.client.as_deref())?)?;
             }
         }
     }
@@ -380,6 +448,7 @@ pub fn main(args: Vec<String>) -> i32 {
     #[cfg(windows)]
     attach_console();
     let mut brief = false;
+    let mut delivered = false;
     let result = parse(args).and_then(|o| {
         if o.words.is_empty() || o.words == ["help"] {
             println!("{HELP}");
@@ -389,7 +458,12 @@ pub fn main(args: Vec<String>) -> i32 {
             println!("{}", env!("CARGO_PKG_VERSION"));
             return Ok(None);
         }
-        brief = o.words[0] == "handling";
+        if o.words == ["wait"] {
+            wait::run(o, &mut delivered)?;
+            return Ok(None);
+        }
+        brief = matches!(o.words[0].as_str(), "handling" | "precheck")
+            && matches!(o.words.get(1).map(String::as_str), Some("begin" | "brief" | "daily"));
         run(o).map(Some)
     });
     match result {
@@ -397,7 +471,11 @@ pub fn main(args: Vec<String>) -> i32 {
         Ok(Some(value)) => println!("{}", serde_json::to_string_pretty(&json!({"ok":true,"data":value})).unwrap()),
         Ok(None) => {}
         Err(error) => {
-            println!("{}", json!({"ok":false,"error":error}));
+            if delivered {
+                eprintln!("游标保存失败：{error}");
+            } else {
+                println!("{}", json!({"ok":false,"error":error}));
+            }
             return 1;
         }
     }

@@ -44,6 +44,7 @@ pub struct Task {
     pub number: i64,
     pub title: String,
     pub description: String,
+    pub ai_precheck: String,
     pub summary: String,
     pub summary_fallback: bool,
     pub content_updated_at: i64,
@@ -78,6 +79,65 @@ pub struct Task {
     pub updated: i64,
 }
 
+pub(crate) fn valid_section_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && !key.contains("--")
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+/// Only standalone markers outside Markdown fences delimit writable sections.
+pub(crate) fn sections(text: &str) -> std::result::Result<Vec<(&str, std::ops::Range<usize>)>, &'static str> {
+    let mut blocks = Vec::new();
+    let mut open = None;
+    let mut fence = None;
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        let from = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let content = line.trim_start_matches(' ');
+        if line.len() - content.len() > 3 {
+            continue;
+        }
+        if let Some((marker, size)) = fence {
+            let tail = content.trim_start_matches(marker);
+            if content.len() - tail.len() >= size && tail.trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ ('`' | '~')) = content.chars().next() {
+            let tail = content.trim_start_matches(marker);
+            let size = content.len() - tail.len();
+            if size >= 3 && (marker != '`' || !tail.contains('`')) {
+                fence = Some((marker, size));
+            }
+            continue;
+        }
+        let Some(tag) = line.strip_prefix("<!-- ").and_then(|s| s.strip_suffix(" -->")) else { continue };
+        let Some((key, kind)) = tag.rsplit_once(':').filter(|(k, _)| valid_section_key(k)) else { continue };
+        match kind {
+            "start" if open.is_some() => return Err("正文区块起止标记重叠"),
+            "start" => open = Some((key, from)),
+            "end" => {
+                let (name, start) = open.take().ok_or("正文区块缺少开始标记")?;
+                if name != key {
+                    return Err("正文区块起止标记不匹配");
+                }
+                blocks.push((key, start..from + line.len()));
+            }
+            _ => {}
+        }
+    }
+    if fence.is_some() {
+        return Err("请先补全正文中的代码围栏");
+    }
+    if open.is_some() {
+        return Err("正文区块缺少结束标记");
+    }
+    Ok(blocks)
+}
+
 impl Task {
     /// The textual fields a patch may name.
     pub fn text_field_mut(&mut self, field: &str) -> Option<&mut String> {
@@ -91,6 +151,35 @@ impl Task {
             "summary" => &mut self.summary,
             _ => return None,
         })
+    }
+
+    /// A model can rewrite the prose, but only a section writer owns its marked block.
+    pub(crate) fn set_ai_text(&mut self, field: &str, value: &str) -> std::result::Result<(), String> {
+        let current = self.text_field_mut(field).ok_or("AI 字段重复或无效")?;
+        if field != "description" || !current.contains("<!-- ") {
+            *current = value.to_owned();
+            return Ok(());
+        }
+        // Merged tasks can contain several sections with the same key.
+        let mut saved = sections(current)?;
+        let mut next = String::with_capacity(value.len());
+        let mut pos = 0;
+        for (key, range) in sections(value)? {
+            if let Some(index) = saved.iter().position(|(k, _)| *k == key) {
+                next.push_str(&value[pos..range.start]);
+                next.push_str(&current[saved.remove(index).1]);
+                pos = range.end;
+            }
+        }
+        next.push_str(&value[pos..]);
+        for (_, range) in saved {
+            if !next.is_empty() {
+                next.push_str("\n\n");
+            }
+            next.push_str(&current[range]);
+        }
+        *current = next;
+        Ok(())
     }
 
     pub fn active(&self) -> bool {

@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Params};
 use serde_json::{json, Value};
 
 use super::{audit, kv, rows, schedules, Db};
+use crate::params::Params as _;
 use crate::tasks::model::{self, deadline_ms, from_json, Task, ACTIVE, CLOSED};
 use crate::tasks::schedule;
 use crate::tasks::tags;
@@ -45,6 +46,26 @@ impl Db {
         self.write(move |tx| edit(tx, &p)).await
     }
 
+    pub(crate) async fn write_precheck(&self, p: Value) -> Result<Value> {
+        self.write(move |tx| {
+            let mut task = need(tx, p.need_str("task_id")?, "事项不存在")?;
+            if p["updated"].as_i64() != Some(task.updated) {
+                crate::bail!("事项已更新，请刷新后重试");
+            }
+            let text = p.need_str("ai_precheck")?;
+            let before = task.payload();
+            if task.ai_precheck == text {
+                return Ok(before);
+            }
+            task.ai_precheck = text.into();
+            task.updated = bump(task.updated);
+            save(tx, &task)?;
+            let after = task.payload();
+            audit::write(tx, "ai_precheck", &task.id, "更新AI预研", &before, &after)?;
+            Ok(after)
+        }).await
+    }
+
     pub async fn task_action(&self, p: Value, work_start: String) -> Result<Value> {
         self.write(move |tx| action(tx, &p, &work_start)).await
     }
@@ -70,7 +91,7 @@ impl Db {
     }
 
     pub async fn complete_ai_edit(&self, edit: AiEdit, result: Value) -> Result<Value> {
-        self.write(move |tx| ai_edit_complete(tx, edit, &result)).await
+        self.write(move |tx| crate::events::with_actor("ai_job", || ai_edit_complete(tx, edit, &result))).await
     }
 
     pub async fn start_generation(&self, p: Value) -> Result<Task> {
@@ -84,7 +105,7 @@ impl Db {
     }
 
     pub async fn complete_generation(&self, draft: Task, result: Result<Value>) -> Result<usize> {
-        self.write(move |tx| generation_complete(tx, &draft, result)).await
+        self.write(move |tx| crate::events::with_actor("ai_job", || generation_complete(tx, &draft, result))).await
     }
 
     pub async fn interrupt_generations(&self) -> Result<usize> {
@@ -104,7 +125,10 @@ impl Db {
 
     /// Generate today's scheduled tasks and resume due deferred ones.
     pub async fn run_due_tasks(&self, at: i64) -> Result<usize> {
-        self.write(move |tx| Ok(schedules::generate(tx, at)? + resume_deferred(tx, at)?)).await
+        self.write(move |tx| {
+            let generated = crate::events::with_actor("schedule", || schedules::generate(tx, at))?;
+            Ok(generated + resume_deferred(tx, at)?)
+        }).await
     }
 }
 
@@ -123,6 +147,39 @@ fn live_messages(conn: &Connection, ids: &[String]) -> Result<Vec<String>> {
         "SELECT j.value FROM json_each(?1) j JOIN messages m ON m.id = j.value WHERE m.withdrawn = 0 ORDER BY j.key",
         [json!(ids).to_string()],
     )
+}
+
+fn apply_section(description: &str, key: &str, text: &str) -> Result<String> {
+    if !model::valid_section_key(key) {
+        crate::bail!("正文区块 key 无效");
+    }
+    let start = format!("<!-- {key}:start -->");
+    let end = format!("<!-- {key}:end -->");
+    let normalized = text.replace("\r\n", "\n");
+    let body = normalized.trim();
+    if body.contains(&start) || body.contains(&end) || !model::sections(body)?.is_empty() {
+        crate::bail!("正文区块内容不能包含起止标记");
+    }
+    if let Some((_, range)) = model::sections(description)?.into_iter().find(|(name, _)| *name == key) {
+        let (from, to) = (range.start, range.end);
+        if body.is_empty() {
+            let before = description[..from].trim_end();
+            let after = description[to..].trim_start();
+            return Ok(match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => after.into(),
+                (false, true) => before.into(),
+                (false, false) => format!("{before}\n\n{after}"),
+            });
+        }
+        return Ok(format!("{}{start}\n{body}\n{end}{}", &description[..from], &description[to..]));
+    }
+    if body.is_empty() {
+        return Ok(description.into());
+    }
+    let block = format!("{start}\n{body}\n{end}");
+    let trimmed = description.trim_end();
+    Ok(if trimmed.is_empty() { block } else { format!("{trimmed}\n\n{block}") })
 }
 
 /// `edit`: create or patch a task from the edit form.
@@ -176,6 +233,10 @@ pub fn edit(conn: &Connection, v: &Value) -> Result<Value> {
                                     crate::bail!("指定位置的正文已变化");
                                 }
                                 next.description.replace_range(byte..byte + text.len(), "");
+                            }
+                            "section" => {
+                                let key = change["key"].as_str().ok_or("正文区块需要 key")?;
+                                next.description = apply_section(&next.description, key, text)?;
                             }
                             _ => crate::bail!("未知正文操作"),
                         }
@@ -255,6 +316,7 @@ pub fn edit(conn: &Connection, v: &Value) -> Result<Value> {
             }
             let at = time::now();
             incoming.id = model::new_id();
+            incoming.ai_precheck.clear();
             incoming.created = at;
             incoming.updated = at;
             incoming.deadline_changed = at;
@@ -410,25 +472,27 @@ pub fn batch(conn: &Connection, v: &Value, work_start: &str) -> Result<Value> {
     Ok(json!({"updated": items.len()}))
 }
 
-const RESUMABLE: &str = "resume_processing = 1 AND status = '待处理' AND archived = 0 AND merged_into = '' \
+const RESUMABLE: &str = "status IN ('待处理','处理中') AND archived = 0 AND merged_into = '' \
     AND deferred_until > 0";
 
-/// The earliest moment a deferred task returns to 处理中.
+/// The next change of focus caused by a deferral expiring.
 pub fn next_resume(conn: &Connection) -> Result<Option<i64>> {
     Ok(conn.query_row(&format!("SELECT min(deferred_until) FROM tasks WHERE {RESUMABLE}"), [], |r| r.get(0))?)
 }
 
-/// Return tasks deferred from 处理中 to it once their time has come.
+/// Expiry clears the deferral and restores processing for tasks deferred from that state.
 pub fn resume_deferred(conn: &Connection, at: i64) -> Result<usize> {
     let due = list(conn, &format!("{RESUMABLE} AND deferred_until <= {at}"))?;
     for mut t in due.iter().cloned() {
         let before = t.payload();
-        t.status = "处理中".into();
+        if t.resume_processing {
+            t.status = "处理中".into();
+        }
         t.deferred_until = 0;
         t.resume_processing = false;
         t.updated = at.max(t.updated + 1);
         let task = store(conn, &t)?;
-        audit::write(conn, "defer_resumed", &task.id, "延后到期，恢复处理中", &before, &task.payload())?;
+        audit::write(conn, "defer_resumed", &task.id, "延后到期", &before, &task.payload())?;
     }
     Ok(due.len())
 }
@@ -644,7 +708,7 @@ pub fn ai_edit_complete(conn: &Connection, edit: AiEdit, result: &Value) -> Resu
         if !EDIT_FIELDS.contains(&field) || !fields.insert(field) {
             crate::bail!("AI返回了不允许或重复的修改字段，原事项未改动");
         }
-        *draft.text_field_mut(field).expect("edit field") = value.into();
+        draft.set_ai_text(field, value)?;
     }
     validate_edit(&draft)?;
     let current = need(conn, &original.id, "事项已不存在")?;
@@ -869,6 +933,7 @@ pub fn save(conn: &Connection, t: &Task) -> Result<()> {
         row["status_changed_at"] = json!(time::now());
         rows::put(conn, "tasks", "id", &row)?;
     }
+    super::events::record(conn, old.as_ref(), t, time::now())?;
     let empty = Task::default();
     let old = old.as_ref().unwrap_or(&empty);
     if old.tags != t.tags {

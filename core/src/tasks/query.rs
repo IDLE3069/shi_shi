@@ -49,6 +49,7 @@ pub fn label(kind: &str) -> &str {
         "manual_create" | "manual_new" => "手动创建事项",
         "ai_create" => "AI 新增事项",
         "ai_update" => "AI 更新事项",
+        "ai_precheck" => "更新AI预研",
         "merge" => "合并事项",
         "undo" => "撤销操作",
         "archive" | "archive_task" => "归档事项",
@@ -65,9 +66,10 @@ pub fn label(kind: &str) -> &str {
     }
 }
 
-const CHANGED: [(&str, &str); 9] = [
+const CHANGED: [(&str, &str); 10] = [
     ("title", "标题"),
     ("description", "描述"),
+    ("ai_precheck", "AI预研"),
     ("status", "状态"),
     ("priority", "优先级"),
     ("tags", "标签"),
@@ -137,9 +139,10 @@ pub(crate) fn snapshot_json(text: Option<String>) -> Value {
 
 /// Audit rows in `[start, end)`, oldest first: the task part of the logs
 /// page (`activity_query`).
-const UPDATE_KINDS: [&str; 13] = [
+const UPDATE_KINDS: [&str; 14] = [
     "ai_create",
     "ai_update",
+    "ai_precheck",
     "ai_evidence",
     "ai_merge_duplicate",
     "manual_edit",

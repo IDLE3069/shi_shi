@@ -19,7 +19,20 @@ PowerShell 使用 `& '<安装目录>\shishi.exe' <命令>` 调用，并捕获输
 & '<安装目录>\shishi.exe' methods
 ```
 
-普通命令输出UTF-8 JSON，先检查`ok`，结果在`data`，失败原因在`error`。失败退出码为1；`--help`、`--version`和成功的`handling brief <处置ID>`输出文本。`handling brief`读取处置说明，并在存在`CODEX_THREAD_ID`时绑定当前Codex会话；失败仍返回JSON。事项列表按`limit`／`offset`分页，可用`focus`筛选待处理、处理中、被阻塞、延后处理；界面`#编号`可搜索，但修改时必须用返回的真实`id`。
+普通命令输出UTF-8 JSON，先检查`ok`，结果在`data`，失败原因在`error`。失败退出码为1；`--help`、`--version`和成功的`handling brief <处置ID>`、`precheck begin`、`precheck brief`、`precheck daily`输出文本。`handling brief`读取处置说明，并在存在`CODEX_THREAD_ID`时绑定当前Codex会话；失败仍返回JSON。事项列表按`limit`／`offset`分页，可用`focus`筛选待处理、处理中、被阻塞、延后处理；界面`#编号`可搜索，但修改时必须用返回的真实`id`。
+
+## 等待事项
+
+需要持续监听时，给每个消费者选择独立游标名。首次需要已有事项时加`--include-existing`，后续沿用同名游标。用与写回相同的`client-id`排除自己的事件，其他来源仍能触发。
+
+```powershell
+$r = & '<安装目录>\shishi.exe' wait --cursor review --include-existing --events created,evidence_added,description_changed,reopened --focus '待处理,处理中' --ignore-client review --stop-outside-work-hours --timeout 110 | Out-String
+& '<安装目录>\shishi.exe' tasks section '<事项ID>' --key review --updated 123 --client-id review --input note.md | Out-String
+```
+
+常驻预研按拾事下发的说明执行。用`tasks get`读取独立字段`ai_precheck`，仅在本次预研中用`precheck write <预研编号> <事项ID> --updated <最新版本> --client-id shishi-precheck --input note.md`提交预研结论。普通编辑保留预研，不把结论拼入`description`。
+
+外层执行时限为120秒时用`--timeout 110`，允许持续挂起时可设为0。`has_more`为真时立即续读同一游标。可用`--ignore-schedule <定时规则ID>`排除自动定时任务。`--work-hours-only`在班外等待至超时或开班，`--stop-outside-work-hours`在处于或进入班外时立即返回`outside_work_hours: true`。`backend_stopping`为真时结束本次监听。`cursor_trimmed`为真时可能有历史缺口，可用新游标补读现有事项。只需编号和变更类型时加`--no-task-snapshot`。`tasks section`按`<!-- key:start -->`与`<!-- key:end -->`原位更新区块，保留其余人工正文，空文本删除该区块。
 
 ## 修改与长操作
 
@@ -34,6 +47,7 @@ PowerShell 使用 `& '<安装目录>\shishi.exe' <命令>` 调用，并捕获输
 
 - 新建事项的 JSON 为 `{"task":{"title":"示例事项","description":"需要跟进的内容","status":"待处理"}}`。修改已有事项先 `tasks get`，在 `task` 中传原 `id`、整数 `updated` 及需要修改的字段。冲突后重新读取并合并用户意图。
 - 记忆保存参数为 `{"kind":"temporary或archived","expected":读取到的整数revision,"text":"完整新正文"}`；临时记忆最多 2000、归档记忆最多 4000 个 Unicode 字符，空字符串表示清空。先读完整正文再修改，不能把摘要当作完整替换内容。
+- 读取当前设置请用 `call state`（结果中的 `config`），局部修改设置用 `call settings_patch`；`call config` 仅用于全量保存完整配置，不会返回配置且会拒绝空对象或残缺对象。
 - AI 长操作提交一次后轮询同一个 `job_id`。`done:false` 表示仍在执行；终态查看内部 `ok` 和 `data`／`error`。查询状态不会重新提交操作。
 - 传输失败、客户端超时或后台重启后，先按请求编号、日志及业务状态核对结果；不要自动重发可能已经执行的修改、命令或 AI 请求。异步编号只在原后台进程有效。
 

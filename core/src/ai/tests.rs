@@ -28,6 +28,23 @@ fn failure_class_follows_reference_order() {
 }
 
 #[test]
+fn markdown_is_part_of_every_task_writing_prompt() {
+    let rules = crate::prompts::default("description_markdown");
+    assert!(rules.contains("Markdown"));
+    let policies = prompt::Policies { purpose: "自定义要求".into(), ..Default::default() };
+    for kind in ["classify", "edit", "format", "schedule"] {
+        let route = prompt::Route {
+            kind: kind.into(),
+            connection: Default::default(),
+            model: "synthetic".into(),
+            effort: String::new(),
+        };
+        let request = prompt::prepare(&policies, &route, &json!({}), &json!({})).unwrap();
+        assert!(request.prompt.contains("自定义要求") && request.prompt.contains(rules), "{kind}");
+    }
+}
+
+#[test]
 fn purpose_rules_require_a_title_and_a_description() {
     let fail = |kind: &str, value: Value| schema::check(kind, &value).unwrap_err().to_string();
     let fields = |pairs: &[(&str, &str)]| -> Value {

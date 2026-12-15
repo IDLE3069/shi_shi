@@ -9,7 +9,7 @@
         FROM ranked
     )
     WHERE (?4 IS NULL OR archived = ?4) AND (?5 IS NULL OR status = ?5) AND (?6 IS NULL OR focus = ?6)
-        AND (?7 = '' OR has_text(title, ?7) OR has_text(description, ?7) OR instr('#' || number, ?7) > 0
+        AND (?7 = '' OR has_text(title, ?7) OR has_text(description, ?7) OR has_text(ai_precheck, ?7) OR instr('#' || number, ?7) > 0
             OR id = ?7)
 ), ordered AS (
     SELECT *, row_number() OVER (ORDER BY level_rank, updated DESC, id) AS slot,

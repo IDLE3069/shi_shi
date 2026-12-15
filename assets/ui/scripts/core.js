@@ -332,6 +332,8 @@ async function copyText(text) {
   }
 }
 async function modalRequest(button, method, params, accept, { label, lockForm = false } = {}) {
+  const editor = lockForm && $('#dialog task-markdown');
+  if (editor) editor.inert = true;
   const controls = lockForm ? [...$('#dialog').querySelectorAll('input,select,textarea,button')] : [button];
   const previous = controls.map((control) => [control, control.disabled]);
   const message = $('#modal-error'),
@@ -352,6 +354,7 @@ async function modalRequest(button, method, params, accept, { label, lockForm = 
     message.textContent = error.message;
   } finally {
     delete button.dataset.pending;
+    if (editor) editor.inert = false;
     previous.forEach(([control, disabled]) => {
       control.disabled = disabled;
     });
@@ -533,8 +536,9 @@ window.refreshState = function (force = false) {
           selectedTags = structuredClone(next.tag_state.filters);
           selectedPriorities = [];
         }
-        state = next._unchanged ? { ...state, ...next } : next;
+        state = next._unchanged ? { ...state, ...next, precheck: next.precheck } : next;
         status();
+        syncPrecheck(state.precheck);
         syncTaskRecordPanel();
         syncUpdateNotice();
         syncEditProgress();

@@ -93,6 +93,12 @@ pub fn handle(owner: &Arc<Owner>, method: &str, params: &Value) -> Option<Result
     Some(match method {
         "pick" => crate::picker::pick(params),
         "open_data" => shell_open(&owner.data.display().to_string()).map(|_| json!(true)),
+        "open_link" => match params["url"].as_str() {
+            Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
+                shell_open(url).map(|_| json!(true))
+            }
+            _ => Err("链接无效".into()),
+        },
         "about_open" => {
             let url = match params["target"].as_str() {
                 Some("github") => "https://github.com/IDLE3069/shi_shi",

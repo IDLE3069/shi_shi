@@ -28,8 +28,8 @@ use shishi_core::HostEvent;
 use std::sync::{mpsc, Arc, Mutex};
 
 /// Page methods the host answers itself (see contract §5).
-pub const HOST_METHODS: [&str; 6] =
-    ["pick", "open_data", "about_open", "update_check", "update_install", "storage_change"];
+pub const HOST_METHODS: [&str; 7] =
+    ["pick", "open_data", "open_link", "about_open", "update_check", "update_install", "storage_change"];
 
 fn main() {
     let raw = std::env::args().skip(1).collect::<Vec<_>>();

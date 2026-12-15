@@ -384,7 +384,7 @@ impl Db {
 
     /// The accept transaction of one batch (§3.2, §4.3).
     pub(crate) async fn accept_analysis_batch(&self, accept: Accept) -> Result<Accepted> {
-        self.write(move |tx| accept_batch(tx, accept)).await
+        self.write(move |tx| crate::events::with_actor("ai_job", || accept_batch(tx, accept))).await
     }
 
     /// The end of a round that ran: a cancellation gives the filter decision

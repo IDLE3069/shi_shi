@@ -35,11 +35,23 @@ const PATCHABLE: [&str; 20] = [
     "message_filter_enabled",
     "leaders",
 ];
-const PROFILES: [&str; 3] = ["analysis", "review", "filter"];
+const PROFILES: [&str; 4] = ["analysis", "review", "filter", "report"];
+/// Core keys a full `config` save must carry so empty or partial calls cannot reset settings.
+const REQUIRED_FULL_CONFIG: [&str; 6] =
+    ["ai_connections", "model_profiles", "work_start", "work_end", "daily_calls", "interval_minutes"];
 
 pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
     match method {
-        "config" => save(ctx, p).await.map(|_| json!(true)),
+        "config" => {
+            let fields = p.as_object().ok_or_else(|| Error::new("完整配置必须是 JSON 对象"))?;
+            if fields.is_empty() {
+                bail!("config 用于全量保存完整配置，不能传空对象；读取请调用 state，局部修改请调用 settings_patch");
+            }
+            if let Some(missing) = REQUIRED_FULL_CONFIG.iter().find(|k| !fields.contains_key(**k)) {
+                bail!("config 需要完整配置对象（缺少 {missing}），局部修改请调用 settings_patch");
+            }
+            save(ctx, p).await.map(|_| json!(true))
+        }
         "settings_patch" => patch(ctx, &p).await,
         _ => Err(Error::new("未知请求")),
     }

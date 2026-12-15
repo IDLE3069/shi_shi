@@ -65,8 +65,12 @@ function reportPart(r, section, title, unit) {
 }
 function reportCard(r) {
   const ai = r.ai_summary,
-    count = (status) => r.status_counts?.[status] ?? 0;
-  return `<div class="report-body">${r.remaining_events ? `<p class="helper archive-coverage">本批已提交，仍有${r.remaining_events}条变更待处理；请以最近一次归档状态为准。</p>` : ''}${r.delta_omitted ? `<p class="helper">变更超出输入上限，最早的${r.delta_omitted}条未交给AI汇总。</p>` : ''}${r.since ? `<p class="helper">统计时段 ${esc(date(r.since))} 至 ${esc(date(r.until - 1))}${r.since < r.history_since ? ` · ${esc(date(r.history_since))}之前的历史未完整保留` : ''}${r.since < r.detail_since ? ` · ${esc(date(r.detail_since))}之前按留存的变更摘要汇总` : ''}</p>` : ''}<p class="helper" ${page === 'reports' ? 'hidden' : ''}>本批归档${r.archived_tasks || 0}个事项${r.skipped_tasks ? ` · ${r.skipped_tasks}个事项处理期间发生变化，保留到下次归档` : ''}</p><div class="report-counts"><span><b>${count('待处理')}</b> 待处理</span><span><b>${count('处理中')}</b> 处理中</span><span><b>${count('已完成')}</b> 已完成</span><span>${reportCount(r, 'delta')}条新增变更</span></div><section class="report-summary"><div class="row"><h3>AI汇总</h3><span class="tiny">${r.summary_status === 'reused' ? '无新增变化 · 沿用上次汇总' : ''}</span></div>${
+    count = (status) => r.status_counts?.[status] ?? 0,
+    batch = r.batch_index, total = r.archive_batches;
+  const batches = total > 1 ? `<div class="row"><span class="helper">第${batch + 1}批 / 共${total}批</span>
+    <button class="quiet small" data-report-id="${esc(r.id)}" data-report-batch="${batch - 1}" ${batch === 0 ? 'disabled' : ''}>上一批</button>
+    <button class="quiet small" data-report-id="${esc(r.id)}" data-report-batch="${batch + 1}" ${batch + 1 === total ? 'disabled' : ''}>下一批</button></div>` : '';
+  return `<div class="report-body">${batches}${r.remaining_events ? `<p class="helper archive-coverage">本批提交时还剩${r.remaining_events}条变更待处理。</p>` : ''}${r.delta_omitted ? `<p class="helper">变更超出输入上限，最早的${r.delta_omitted}条未交给AI汇总。</p>` : ''}${r.since ? `<p class="helper">统计时段 ${esc(date(r.since))} 至 ${esc(date(r.until - 1))}${r.since < r.history_since ? ` · ${esc(date(r.history_since))}之前的历史未完整保留` : ''}${r.since < r.detail_since ? ` · ${esc(date(r.detail_since))}之前按留存的变更摘要汇总` : ''}</p>` : ''}<p class="helper" ${page === 'reports' ? 'hidden' : ''}>本批归档${r.archived_tasks || 0}个事项${r.skipped_tasks ? ` · ${r.skipped_tasks}个事项处理期间发生变化，保留到下次归档` : ''}</p><div class="report-counts"><span><b>${count('待处理')}</b> 待处理</span><span><b>${count('处理中')}</b> 处理中</span><span><b>${count('已完成')}</b> 已完成</span><span>${reportCount(r, 'delta')}条新增变更</span></div><section class="report-summary"><div class="row"><h3>AI汇总</h3><span class="tiny">${r.summary_status === 'reused' ? '无新增变化 · 沿用上次汇总' : ''}</span></div>${
     ai
       ? `<p class="summary-lead">${esc(ai.summary)}</p><div class="report-columns">${[
           ['completed', '已完成', 'green'],
@@ -96,7 +100,7 @@ function updateReportBody(id) {
   if (r && host) setHtml(host, reportBodyContent(r, reportView(r)), { animate: false });
 }
 async function readReport(r, section, offset = 0) {
-  return rpc('report_detail', { id: r.id, revision: state.reports_revision, section, offset, limit: 50 });
+  return rpc('report_detail', { id: r.id, batch: reportView(r).batch ?? r.batch_index, revision: state.reports_revision, section, offset, limit: 50 });
 }
 async function loadReport(r, section = 'summary') {
   const id = r.id,
@@ -202,8 +206,10 @@ function renderReports() {
   for (const id of reportViews.keys()) if (!ids.has(id)) reportViews.delete(id);
   if (reports.length) {
     const view = reportView(reports[0]);
-    view.summary = reports[0];
-    view.stale = false;
+    if (view.batch === undefined) {
+      view.summary = reports[0];
+      view.stale = false;
+    }
   }
   for (const key of reportOpened)
     if (!reports.some((r) => key === r.id || key.startsWith(r.id + ':'))) reportOpened.delete(key);
@@ -243,7 +249,7 @@ function renderReports() {
                 remove = page === 'reports' ? `<button class="quiet small" data-report-remove="${esc(id)}" aria-label="删除《${esc(r.label)}》（${esc(date(r.time))}）">删除</button>` : '',
                 content = i === 0
                   ? `<header><div class="tiny">最新汇总</div><h2>${esc(r.label)} <span>${esc(r.date)}</span></h2><time>${esc(date(r.time))}</time></header>${body}`
-                  : `<details class="report-history" data-report-id="${esc(id)}" ${reportOpened.has(id) ? 'open' : ''}><summary><span>${esc(r.label)}</span><time>${esc(date(r.time))}</time></summary>${body}</details>`;
+                  : `<details class="report-history" data-report-id="${esc(id)}" ${reportOpened.has(id) ? 'open' : ''}><summary><span>${esc(r.label)}</span>${r.archive_batches > 1 ? ` <small class="tiny">${r.archive_batches}批</small>` : ''}<time>${esc(date(r.time))}</time></summary>${body}</details>`;
               return `<article class="report-card" data-report-key="${esc(id)}">${remove}${content}</article>`;
             })
             .join('')
@@ -285,11 +291,17 @@ document.addEventListener(
   true,
 );
 document.addEventListener('click', (event) => {
-  const button = event.target.closest('[data-report-more],[data-report-retry]');
+  const button = event.target.closest('[data-report-more],[data-report-retry],[data-report-batch]');
   if (!button) return;
   const id = button.dataset.reportId || button.dataset.reportRetry,
     r = state.reports.find((r) => r.id === id);
-  if (r) void loadReport(r, button.dataset.reportMore || 'summary');
+  if (!r) return;
+  if (button.dataset.reportBatch !== undefined) {
+    const batch = Number(button.dataset.reportBatch), latest = reportView(r).summary.archive_batches - 1;
+    reportViews.delete(id);
+    if (batch < latest) reportView(r).batch = batch;
+  }
+  void loadReport(r, button.dataset.reportMore || 'summary');
 });
 
 const actionNames = {
@@ -308,6 +320,7 @@ const actionNames = {
   defer_resumed: '延后到期恢复处理',
   ai_create: 'AI 新建事项',
   ai_update: 'AI 更新事项',
+  ai_precheck: '更新AI预研',
   merge: '合并事项',
   undo: '撤销修改',
   deadline_update: '对话更新截止时间',

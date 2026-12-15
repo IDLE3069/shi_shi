@@ -123,6 +123,10 @@ pub async fn handle(ctx: &std::sync::Arc<crate::Ctx>, method: &str, p: Value) ->
         "analysis_session_open" => connections::open_session(&p),
         "models" if p.get("connection").is_some() => connections::connection_models(ctx, &p).await,
         "models" => crate::exec::blocking(|| codex::list_models().map_err(crate::Error)).await,
+        "detect" if p["driver"] == "opencode" => {
+            let saved = p["saved"].as_str().unwrap_or("").to_owned();
+            crate::exec::blocking(move || Ok(connections::detect_opencode(&saved))).await
+        }
         "detect" if p["driver"] == "dsh" => {
             let saved = p["saved"].as_str().unwrap_or("").to_string();
             crate::exec::blocking(move || Ok(connections::detect_dsh(&saved))).await

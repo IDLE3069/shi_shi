@@ -114,7 +114,7 @@ pub enum Signal {
 }
 
 /// Runs one business or host method for the CLI; blocks until it ends.
-pub type Handler = dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync;
+pub type Handler = dyn Fn(&str, Value, &str, Option<TcpStream>) -> Result<Value, String> + Send + Sync;
 
 /// A running listener; dropping it stops accepting and removes the route.
 pub struct Service {
@@ -164,7 +164,7 @@ pub fn start(
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                if connections.fetch_add(1, Ordering::SeqCst) >= 32 {
+                if connections.fetch_add(1, Ordering::SeqCst) >= 64 {
                     connections.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
@@ -192,6 +192,7 @@ fn serve(mut stream: TcpStream, token: &str, owners: &Arc<Owners>, handler: &Han
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut id = Value::Null;
     let mut after = None;
+    let mut active = None;
     let result = (|| -> Result<Value, String> {
         let mut line = String::new();
         BufReader::new(&mut stream).take(wire::REQUEST_LIMIT + 1).read_line(&mut line).map_err(|e| e.to_string())?;
@@ -207,6 +208,10 @@ fn serve(mut stream: TcpStream, token: &str, owners: &Arc<Owners>, handler: &Han
             return Err("请求编号无效".into());
         }
         let method = request["method"].as_str().ok_or("缺少操作名")?;
+        let client = match request.get("client_id") {
+            None => "",
+            Some(v) => v.as_str().filter(|s| shishi_core::events::valid_client(s)).ok_or("client_id无效")?,
+        };
         let params = request["params"].clone();
         if !params.is_object() {
             return Err("参数必须是 JSON 对象".into());
@@ -233,8 +238,13 @@ fn serve(mut stream: TcpStream, token: &str, owners: &Arc<Owners>, handler: &Han
             "pick" => Err("文件选择器需要图形界面；CLI 请直接向对应业务方法传入路径".into()),
             _ => {
                 owners.acquire(false)?;
-                let _active = owners.begin()?;
-                let result = handler(method, params);
+                active = Some(owners.begin()?);
+                let peer =
+                    if method == "events_wait" { Some(stream.try_clone().map_err(|e| e.to_string())?) } else { None };
+                let result = handler(method, params, client, peer);
+                if method == "events_wait" {
+                    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+                }
                 if result.is_ok() && HANDING_OFF.contains(&method) {
                     after = Some(Signal::Handoff);
                 }
@@ -248,6 +258,7 @@ fn serve(mut stream: TcpStream, token: &str, owners: &Arc<Owners>, handler: &Han
     };
     let mut output = BufWriter::new(stream);
     let _ = writeln!(output, "{response}").and_then(|_| output.flush());
+    drop(active);
     // Change the lifecycle only after the caller has its answer.
     if let Some(value) = after {
         signal(value);

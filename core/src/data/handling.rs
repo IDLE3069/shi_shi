@@ -1,11 +1,12 @@
-//! Handling runs: the session ShiShi starts in Codex or DSH for a task.
+//! Handling runs and their client sessions for a task.
 
-use rusqlite::{params, Connection};
-use serde_json::{Map, Value};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
 
-use super::Db;
+use super::{kv, Db};
 use crate::ai::Mode;
 use crate::handling::{head, Run};
+use crate::params::Params;
 use crate::state::Scope;
 use crate::tasks::model::Task;
 use crate::{Config, Error, Result};
@@ -45,7 +46,54 @@ pub(crate) fn part(conn: &Connection, scope: &Scope, out: &mut Map<String, Value
     Ok(())
 }
 
+fn picks(conn: &Connection, key: &str) -> Result<Vec<Value>> {
+    Ok(kv::get(conn, key)?.unwrap_or_default())
+}
+
+/// The most recent project is also the direct launch choice.
+fn remember(conn: &Connection, key: &str, pick: Value) -> Result<()> {
+    let mut saved = picks(conn, key)?;
+    if saved.first() == Some(&pick) {
+        return Ok(());
+    }
+    saved.retain(|p| p["connection_id"] != pick["connection_id"] || p["cwd"] != pick["cwd"]);
+    saved.insert(0, pick);
+    kv::set(conn, key, &saved)
+}
+
 impl Db {
+    pub(crate) async fn precheck(&self) -> Result<Value> {
+        self.read(|c| Ok(kv::get(c, "precheck")?.unwrap_or(Value::Null))).await
+    }
+
+    pub(crate) async fn save_precheck(&self, plan: Value) -> Result<()> {
+        self.write(move |tx| {
+            let o = &plan["options"];
+            if !o.is_null() {
+                remember(tx, "precheck_picks", json!({"connection_id":o["connection_id"],
+                    "cwd":o["project"]["cwd"],"model":o.str_of("model"),"effort":o.str_of("effort")}))?;
+            }
+            kv::set(tx, "precheck", &plan)
+        }).await
+    }
+
+    pub(crate) async fn precheck_choices(&self) -> Result<(Vec<Value>, Vec<Value>)> {
+        self.read(|c| {
+            let schedules = super::schedules::list(c)?.into_iter()
+                .filter(|s| s.report_period.is_empty())
+                .map(|s| json!({"id":s.id, "title":s.title})).collect();
+            Ok((schedules, picks(c, "precheck_picks")?))
+        }).await
+    }
+
+    pub(crate) async fn begin_handling_run(&self, run: Run) -> Result<()> {
+        self.write(move |tx| {
+            remember(tx, "handling_picks", json!({"connection_id":run.connection.id,
+                "cwd":run.cwd,"model":run.model,"effort":run.effort}))?;
+            save(tx, &run)
+        }).await
+    }
+
     pub async fn handling_run(&self, id: String) -> Result<Option<Run>> {
         self.read(move |c| get(c, &id)).await
     }
@@ -91,11 +139,19 @@ impl Db {
         .await
     }
 
-    /// The task and effective policy the handling dialog opens on.
-    pub async fn handling_prepare(&self, task: String) -> Result<(Task, String)> {
+    /// The task, effective policy and latest work folder when the dialog opens.
+    pub async fn handling_prepare(&self, task: String) -> Result<(Task, String, Option<Value>, Vec<Value>)> {
         self.read(move |c| {
             let task = super::tasks::get(c, &task)?.ok_or_else(|| Error::new("事项不存在"))?;
-            Ok((task, super::prompts::effective(c, "handling")?))
+            let folder = c.query_row(
+                "SELECT json_extract(data, '$.cwd'), json_extract(data, '$.project_name')
+                 FROM handling_runs WHERE task_id=?1 ORDER BY created DESC, rowid DESC LIMIT 1", [&task.id],
+                |r| {
+                    let cwd: String = r.get(0)?;
+                    Ok(json!({"id":cwd,"cwd":cwd,"name":r.get::<_, String>(1)?}))
+                },
+            ).optional()?;
+            Ok((task, super::prompts::effective(c, "handling")?, folder, picks(c, "handling_picks")?))
         })
         .await
     }

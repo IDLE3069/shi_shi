@@ -89,6 +89,7 @@ pub fn source_info(route: &Route) -> Value {
     let source = match c.driver.as_str() {
         _ if !c.name.trim().is_empty() => &c.name,
         "dsh" => "DeepSeek Harness",
+        "opencode" => "OpenCode",
         "api" => "API",
         _ => "Codex",
     };
@@ -201,6 +202,7 @@ fn purpose_segment(policies: &Policies, kind: &str, payload: &Value, driver: &st
     }
     let mut fragments = vec![];
     fragments.extend(task.then_some("task_fields"));
+    fragments.extend((task || kind == "schedule").then_some("description_markdown"));
     fragments.extend((task || kind == "schedule" || kind == "learning").then_some("tags"));
     if kind == "classify" {
         fragments.extend(["memory", "memory_io", "notification_summary", "task_status_protocol"]);
@@ -227,7 +229,7 @@ fn purpose_segment(policies: &Policies, kind: &str, payload: &Value, driver: &st
     if payload["_local_context"]["images"].is_array() {
         text.push_str(prompts::default("images"));
     }
-    if driver == "dsh" {
+    if matches!(driver, "dsh" | "opencode") {
         text.push_str(prompts::default("dsh_submit"));
     }
     text
@@ -369,7 +371,7 @@ pub fn prepare(policies: &Policies, route: &Route, payload: &Value, runtime: &Va
             json_words(&shishi_api::openai::responses_body(&body(), route.connection.stream, None))
         }
         "api" | "codex" => json_words(&body()),
-        "dsh" => super::native::body_input_chars(&schema, &body()),
+        "dsh" | "opencode" => super::native::body_input_chars(&schema, &body()),
         _ => 0,
     }
     .saturating_sub(base);

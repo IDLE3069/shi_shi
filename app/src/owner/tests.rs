@@ -21,7 +21,7 @@ fn second_launch_forwards_to_the_owner_and_never_opens_the_data() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Signal::Show);
     assert!(owner.owners.gui());
     let route = wire::probe(&root).unwrap().unwrap();
-    let error = wire::success(wire::call(&route, "nope", json!({})).unwrap()).unwrap_err();
+    let error = wire::success(wire::call(&route, "nope", json!({}), None).unwrap()).unwrap_err();
     assert_eq!(error, "未知请求");
     drop(service);
     drop(owner);

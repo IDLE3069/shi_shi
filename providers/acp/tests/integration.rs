@@ -431,12 +431,14 @@ fn cmd_wrapper_keeps_percent_exclamation_and_shell_operators_literal() {
 
 #[test]
 fn analysis_submission_contract() {
-    for scenario in ["accepted", "close-error", "no-close", "invalid", "cancelled", "missing"] {
+    for scenario in ["accepted", "opencode", "wrong-mode", "close-error", "no-close", "invalid", "cancelled", "missing"]
+    {
         let dir = temp_dir(&format!("analysis-{scenario}"));
         let prompt_file = dir.join("prompt.txt");
         let requests_file = dir.join("requests.jsonl");
-        let accepted_scenario = matches!(scenario, "accepted" | "close-error" | "no-close");
+        let accepted_scenario = matches!(scenario, "accepted" | "opencode" | "close-error" | "no-close");
         let wire_scenario = match scenario {
+            "opencode" => "opencode",
             "cancelled" => "submit-cancel",
             "missing" => "missing",
             _ => "submit",
@@ -467,8 +469,15 @@ fn analysis_submission_contract() {
             prompt: "EXACT_PREPARED_ANALYSIS_PAYLOAD".into(),
             workdir: dir.clone(),
             app_exe: example("submit_mcp"),
-            model: accepted_scenario.then(|| ("mock".into(), "mock-model".into())),
+            model: accepted_scenario.then(|| {
+                if scenario == "opencode" {
+                    (String::new(), "fixture/group/unit".into())
+                } else {
+                    ("mock".into(), "mock-model".into())
+                }
+            }),
             effort: accepted_scenario.then(|| "high".into()),
+            required_mode: matches!(scenario, "opencode" | "wrong-mode").then_some("shishi-analysis"),
         };
         let prepared = analysis::prepare(&dir.join("tickets"), &spec).unwrap();
         let result = analysis::run(&client, &spec, &prepared, Duration::from_secs(10), &mut |_| {});
@@ -478,9 +487,13 @@ fn analysis_submission_contract() {
                 let accepted = result.unwrap();
                 assert_eq!(accepted.value["reason"], "mock");
                 assert_eq!(accepted.session_id, "mock-session-1");
-                assert_eq!(accepted.session_closed, scenario == "accepted");
+                assert_eq!(accepted.session_closed, matches!(scenario, "accepted" | "opencode"));
                 assert_eq!(std::fs::read_to_string(&prompt_file).unwrap(), spec.prompt);
                 assert_eq!(accepted.prompt.usage.unwrap().total_tokens, 3);
+            }
+            "wrong-mode" => {
+                assert!(result.unwrap_err().to_string().contains("未加载拾事受限代理"));
+                assert!(!prompt_file.exists());
             }
             "cancelled" => assert!(matches!(result, Err(AnalysisError::Stopped(reason)) if reason == "cancelled")),
             _ => assert!(matches!(result, Err(AnalysisError::MissingSubmission)), "{scenario}: {result:?}"),
@@ -495,14 +508,16 @@ fn analysis_submission_contract() {
             expected.extend(["session/set_config_option", "session/set_config_option"]);
             assert_eq!(
                 requests[2]["params"],
-                json!({"sessionId":"mock-session-1", "configId":"model", "value":"[\"mock\",\"mock-model\"]"})
+                json!({"sessionId":"mock-session-1", "configId":"model", "value": if scenario == "opencode" { "fixture/group/unit" } else { r#"["mock","mock-model"]"# }})
             );
             assert_eq!(
                 requests[3]["params"],
-                json!({"sessionId":"mock-session-1", "configId":"reasoning_effort", "value":"high"})
+                json!({"sessionId":"mock-session-1", "configId":if scenario == "opencode" { "effort" } else { "reasoning_effort" }, "value":"high"})
             );
         }
-        expected.push("session/prompt");
+        if scenario != "wrong-mode" {
+            expected.push("session/prompt");
+        }
         if scenario != "no-close" {
             expected.push("session/close");
         }

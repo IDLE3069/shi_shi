@@ -158,7 +158,7 @@ pub(crate) fn policies(conn: &Connection, kind: &str) -> Result<Policies> {
 // ---- calendar -------------------------------------------------------------
 
 /// The publication years and overrides covering `from..=to`.
-fn load_calendar(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Result<Calendar> {
+pub(super) fn load_calendar(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Result<Calendar> {
     let mut calendar = Calendar::default();
     let mut stmt =
         conn.prepare_cached("SELECT year, days, fetched_at FROM holiday_years WHERE year BETWEEN ?1 AND ?2")?;
@@ -551,7 +551,9 @@ impl Db {
 
     /// `work_state` at `at`.
     pub async fn set_work_state(&self, config: Arc<Config>, p: Value, at: i64) -> Result<Value> {
-        self.write(move |tx| set_work_state(tx, &config, &p, at)).await
+        let value = self.write(move |tx| set_work_state(tx, &config, &p, at)).await?;
+        self.work_changed.send_replace(());
+        Ok(value)
     }
 
     /// One boundary tick; the write transaction is opened only when the
@@ -574,6 +576,8 @@ impl Db {
 
     /// Store a fetched holiday year.
     pub async fn save_holiday_year(&self, year: Year) -> Result<()> {
-        self.write(move |tx| save_holiday_year(tx, &year)).await
+        self.write(move |tx| save_holiday_year(tx, &year)).await?;
+        self.work_changed.send_replace(());
+        Ok(())
     }
 }

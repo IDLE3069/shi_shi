@@ -19,7 +19,7 @@ Windows x64 Rust desktop application. UI lives in assets; Rust handles IPC, pers
 - 不做：为Codex处置增加审批、替换图片转换的PowerShell实现、配置并发保存的合并（以最后一次写入为准）、旧自动触发的外部取消、整轮冻结归档输入、重启断点续跑、为假设故障建设备份恢复补偿重试体系、为资源指标擅自改变既有功能和交互。
 - 中文与英文标识之间不加空格；提交说明为一句中文描述，不附正文。
 
-- The public release checkout uses `main`; a private development checkout uses `test`. Preserve the checkout's role when synchronizing reviewed source snapshots, and use another branch only when the user explicitly requests it.
+- Use `main` for public releases. Use another branch only when the user explicitly requests it.
 - After implementation, pull and integrate remote changes before review, validation, and packaging. Resolve routine merge conflicts autonomously; ask about conflicts in functionality or design. Review and validate the integrated tree, and build the installer from that same tree.
 
 - Keep all real messages, personal settings, credentials, private adapters and build outputs out of source control.

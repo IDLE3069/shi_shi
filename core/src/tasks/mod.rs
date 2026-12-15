@@ -91,7 +91,9 @@ pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
             crate::ai::ask::require(ctx, "format").await?;
             let draft = db.start_generation(p).await?;
             let (worker, pending) = (ctx.clone(), draft.clone());
-            tokio::spawn(async move { generate(&worker, pending).await });
+            tokio::spawn(
+                crate::events::ORIGIN.scope(crate::events::origin(), async move { generate(&worker, pending).await }),
+            );
             Ok(draft.payload())
         }
         _ => Err(Error::new("未知请求")),

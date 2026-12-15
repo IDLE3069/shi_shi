@@ -44,7 +44,7 @@ function renderSchedules() {
   const schedules = state.schedules || [];
   setHtml(
     '#view',
-    `<div class="page schedule-page">${reviewTabs()}<div class="schedule-intro">定时生成${help('应用运行时生效；重新打开只补当天已到点的事项，不补往日。')}</div>${schedules.length ? schedules.map((s) => `<article class="schedule-card ${s.enabled ? '' : 'paused'}"><div class="schedule-heading"><h2>${esc(s.title)}</h2><button class="mini-switch schedule-switch ${s.enabled ? 'on' : ''}" role="switch" aria-label="${esc(s.title)}：${s.enabled ? '暂停' : '启用'}定时生成" aria-checked="${!!s.enabled}" aria-busy="${scheduleSaving.has(s.id)}" title="${scheduleSaving.has(s.id) ? '正在保存…' : s.enabled ? '已启用，点击暂停' : '已暂停，点击启用'}" data-schedule-toggle="${s.id}" ${scheduleSaving.has(s.id) ? 'disabled' : ''}><i></i></button></div><div class="schedule-timing">${s.report_period ? '生成报表 · ' : '生成事项 · '}${esc(scheduleLabel(s))} </div>${s.description ? `<div class="description">${esc(s.description)}</div>` : ''}<div class="row">${extraTagBadges(s)}</div><div class="helper" style="margin-top:10px">${s.enabled ? (s.next_at ? '下次生成 ' + esc(date(s.next_at)) : '等待下次生成时间') : '暂停期间不生成事项'}${s.last_generated_on ? ' · 上次生成 ' + esc(s.last_generated_on) : ''}</div><div class="schedule-actions"><button data-schedule-edit="${s.id}">编辑</button><button class="quiet" data-schedule-remove="${s.id}">删除</button></div>${scheduleSaveErrors.has(s.id) ? `<p class="schedule-save-error error-box" role="alert">${esc(scheduleSaveErrors.get(s.id))}<button class="quiet" data-schedule-toggle="${s.id}">重试</button></p>` : ''}</article>`).join('') : empty('暂无定时事项', '自己填写规则，或输入“每个工作日 9:00 整理本周计划”。', '<button class="primary" data-action="new-schedule">新建定时事项</button>')}</div>`,
+    `<div class="page schedule-page">${reviewTabs()}<div class="schedule-intro">定时生成${help('应用运行时生效；重新打开只补当天已到点的事项，不补往日。')}</div>${schedules.length ? schedules.map((s) => `<article class="schedule-card ${s.enabled ? '' : 'paused'}"><div class="schedule-heading"><h2>${esc(s.title)}</h2><button class="mini-switch schedule-switch ${s.enabled ? 'on' : ''}" role="switch" aria-label="${esc(s.title)}：${s.enabled ? '暂停' : '启用'}定时生成" aria-checked="${!!s.enabled}" aria-busy="${scheduleSaving.has(s.id)}" title="${scheduleSaving.has(s.id) ? '正在保存…' : s.enabled ? '已启用，点击暂停' : '已暂停，点击启用'}" data-schedule-toggle="${s.id}" ${scheduleSaving.has(s.id) ? 'disabled' : ''}><i></i></button></div><div class="schedule-timing">${s.report_period ? '生成报表 · ' : '生成事项 · '}${esc(scheduleLabel(s))} </div>${s.description ? `${taskMarkdown(s.description)}` : ''}<div class="row">${extraTagBadges(s)}</div><div class="helper" style="margin-top:10px">${s.enabled ? (s.next_at ? '下次生成 ' + esc(date(s.next_at)) : '等待下次生成时间') : '暂停期间不生成事项'}${s.last_generated_on ? ' · 上次生成 ' + esc(s.last_generated_on) : ''}</div><div class="schedule-actions"><button data-schedule-edit="${s.id}">编辑</button><button class="quiet" data-schedule-remove="${s.id}">删除</button></div>${scheduleSaveErrors.has(s.id) ? `<p class="schedule-save-error error-box" role="alert">${esc(scheduleSaveErrors.get(s.id))}<button class="quiet" data-schedule-toggle="${s.id}">重试</button></p>` : ''}</article>`).join('') : empty('暂无定时事项', '自己填写规则，或输入“每个工作日 9:00 整理本周计划”。', '<button class="primary" data-action="new-schedule">新建定时事项</button>')}</div>`,
   );
 }
 function scheduleForm(
@@ -74,15 +74,20 @@ function scheduleForm(
           <span id="s-month-group" class="row" ${s.frequency === 'monthly' ? '' : 'hidden'}><input id="s-month" type="number" min="1" max="31" aria-label="每月日期" value="${esc(s.month_day)}">日${help('当月没有这个日期时，在该月最后一天生成。')}</span>
         </div></div>
         <div class="form-group"><label for="s-time">生成时间</label><input id="s-time" type="time" value="${esc(s.time)}"></div>
-      </div><div class="form-group" id="s-weekday-group" ${s.frequency === 'weekly' ? '' : 'hidden'}><label>重复星期（可多选）</label><div class="weekdays">${weekdayNames.map((d, i) => `<label><input type="checkbox" name="s-weekday" value="${i + 1}" ${(s.weekdays || []).includes(i + 1) ? 'checked' : ''}>周${d}</label>`).join('')}</div></div><div id="s-task" ${s.report_period ? 'hidden' : ''}><div class="form-group"><label for="s-description">事项描述（可选）</label><textarea id="s-description" maxlength="6000" rows="3">${esc(s.description)}</textarea></div>${taskTagEditor(s)}</div><label class="check"><input id="s-enabled" type="checkbox" ${s.enabled ? 'checked' : ''}>启用此定时事项</label><div class="helper">新建、修改时间或重新启用后，从下一个到点时间开始；同一规则每天最多生成一次。编辑或删除规则不会改动已生成事项。</div><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button class="primary" data-action="save-schedule">保存定时事项</button></div></div>`,
+      </div><div class="form-group" id="s-weekday-group" ${s.frequency === 'weekly' ? '' : 'hidden'}><label>重复星期（可多选）</label><div class="weekdays">${weekdayNames.map((d, i) => `<label><input type="checkbox" name="s-weekday" value="${i + 1}" ${(s.weekdays || []).includes(i + 1) ? 'checked' : ''}>周${d}</label>`).join('')}</div></div><div id="s-task" ${s.report_period ? 'hidden' : ''}><div class="form-group"><label>事项描述（可选）</label><task-markdown id="s-description"><textarea aria-label="事项描述源码" maxlength="6000" hidden>\n${esc(s.description)}</textarea></task-markdown></div>${taskTagEditor(s)}</div><label class="check"><input id="s-enabled" type="checkbox" ${s.enabled ? 'checked' : ''}>启用此定时事项</label><div class="helper">新建、修改时间或重新启用后，从下一个到点时间开始；同一规则每天最多生成一次。编辑或删除规则不会改动已生成事项。</div><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button class="primary" data-action="save-schedule">保存定时事项</button></div></div>`,
   );
   $('#s-title').focus();
+}
+// Textareas normalize CRLF even when the user only edited the title.
+function readDescription(id, original) {
+  const value = $(id).value;
+  return value === original.replace(/\r\n?/g, '\n') ? original : value;
 }
 function readScheduleForm() {
   return {
     ...modalSchedule,
     title: $('#s-title').value,
-    description: $('#s-description').value,
+    description: readDescription('#s-description', modalSchedule.description),
     frequency: $('#s-frequency').value,
     month_day: Number($('#s-month').value),
     report_period: $('#s-kind').value === 'report' ? readPeriod() : '',
@@ -99,6 +104,8 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 's-kind') {
     $('#s-report').hidden = e.target.value !== 'report';
     $('#s-task').hidden = e.target.value === 'report';
+    const description = $('#s-description');
+    if (e.target.value === 'task' && !description.view && description.source.hidden) description.edit();
   }
   if (e.target.id === 'r-window') {
     $('#r-count').hidden = e.target.value !== 'rolling';
@@ -117,8 +124,9 @@ function newModal(text = '', sources = []) {
 }
 function formModal(t) {
   modalTask = structuredClone(t);
+  delete modalTask.ai_precheck;
   setModal(
-    `<h2>${t.id ? '编辑事项' : '新建事项'}</h2>${t.id ? `<div class="schedule-natural"><label for="edit-instruction">一句话修改</label><textarea id="edit-instruction" maxlength="6000" rows="3" placeholder="例如：问题已定位，现在等测试验证，优先级改为高，截止时间延到明天17点。"></textarea><button data-action="ai-edit-task">AI 分析并更新</button><div id="edit-ai-progress" class="helper" hidden></div>${help('仅修改当前事项，未涉及的内容保留；下方仍可手动编辑。')}</div>` : ''}<div class="form-group"><label>标题</label><input id="f-title" value="${esc(t.title)}"></div><div class="form-group"><label>描述</label><textarea id="f-description">${esc(t.description)}</textarea></div>${taskTagEditor(t, true)}<div class="form-group"><label>状态</label><input id="f-status" type="hidden" value="${esc(t.status || '待处理')}"><div class="task-status-choices" role="radiogroup" aria-label="状态">${['待处理', '处理中', '已完成', '无需处理', '已取消'].map((p) => `<button type="button" role="radio" aria-checked="${p === (t.status || '待处理')}" tabindex="${p === (t.status || '待处理') ? 0 : -1}" data-task-status-value="${p}">${p}</button>`).join('')}</div></div><details class="task-other-settings" ${t.id && (t.due || t.blocker?.trim() || t.waiting_for?.trim()) ? 'open' : ''}><summary>其他设置</summary><div class="form-group"><label>截止时间</label><input id="f-due" type="datetime-local" value="${esc(localDue(t.due))}"></div><div class="form-group"><label>阻塞点</label><input id="f-blocker" value="${esc(t.blocker)}"></div><div class="form-group"><label>等待谁</label><input id="f-wait" value="${esc(t.waiting_for)}"></div></details><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button class="primary" data-action="save-task">保存事项</button></div>`,
+    `<h2>${t.id ? '编辑事项' : '新建事项'}</h2>${t.id ? `<div class="schedule-natural"><label for="edit-instruction">一句话修改</label><textarea id="edit-instruction" maxlength="6000" rows="3" placeholder="例如：问题已定位，现在等测试验证，优先级改为高，截止时间延到明天17点。"></textarea><button data-action="ai-edit-task">AI 分析并更新</button><div id="edit-ai-progress" class="helper" hidden></div>${help('仅修改当前事项，未涉及的内容保留；下方仍可手动编辑。')}</div>` : ''}<div class="form-group"><label>标题</label><input id="f-title" value="${esc(t.title)}"></div><div class="form-group"><label>描述</label><task-markdown id="f-description"><textarea aria-label="事项描述源码" hidden>\n${esc(t.description)}</textarea></task-markdown></div>${taskTagEditor(t, true)}<div class="form-group"><label>状态</label><input id="f-status" type="hidden" value="${esc(t.status || '待处理')}"><div class="task-status-choices" role="radiogroup" aria-label="状态">${['待处理', '处理中', '已完成', '无需处理', '已取消'].map((p) => `<button type="button" role="radio" aria-checked="${p === (t.status || '待处理')}" tabindex="${p === (t.status || '待处理') ? 0 : -1}" data-task-status-value="${p}">${p}</button>`).join('')}</div></div><details class="task-other-settings" ${t.id && (t.due || t.blocker?.trim() || t.waiting_for?.trim()) ? 'open' : ''}><summary>其他设置</summary><div class="form-group"><label>截止时间</label><input id="f-due" type="datetime-local" value="${esc(localDue(t.due))}"></div><div class="form-group"><label>阻塞点</label><input id="f-blocker" value="${esc(t.blocker)}"></div><div class="form-group"><label>等待谁</label><input id="f-wait" value="${esc(t.waiting_for)}"></div></details><div id="modal-error" class="error-box"></div><div class="dialog-foot"><button data-action="close">取消</button><button class="primary" data-action="save-task">保存事项</button></div>`,
   );
 }
 function readTaskForm() {
@@ -126,7 +134,7 @@ function readTaskForm() {
     ...modalTask,
     tags: readTaskTags(),
     title: $('#f-title').value,
-    description: $('#f-description').value,
+    description: readDescription('#f-description', modalTask.description),
     status: $('#f-status').value,
     due: $('#f-due').value ? $('#f-due').value + ':00+08:00' : '',
     follow_deadline: true,

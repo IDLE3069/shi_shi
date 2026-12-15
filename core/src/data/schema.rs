@@ -31,6 +31,11 @@ const STEPS: &[&str] = &[
             coalesce((SELECT body ->> '$.date' FROM reports WHERE archive=0 AND source_id='legacy'
                       ORDER BY time DESC,seq DESC LIMIT 1),'')
      FROM (SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS at);",
+    "ALTER TABLE reports ADD COLUMN nightly_attempt TEXT AS
+       (CASE WHEN archive=1 AND body ->> '$.trigger'='nightly_archive' THEN body ->> '$.attempt_id' END);
+     CREATE INDEX reports_nightly_attempt ON reports(nightly_attempt) WHERE nightly_attempt IS NOT NULL;",
+    include_str!("sql/events.sql"),
+    "ALTER TABLE tasks ADD COLUMN ai_precheck TEXT NOT NULL DEFAULT '';",
 ];
 
 /// Scalar functions the queries rely on. SQLite's `lower()` folds ASCII

@@ -30,6 +30,7 @@ const fieldNames = {
   category: '事项类型',
   title: '标题',
   description: '描述',
+  ai_precheck: 'AI预研',
   priority: '优先级',
   environment: '环境',
   status: '状态',
@@ -320,7 +321,7 @@ function logEntry(a) {
       ? `<div class="event-description">${a.kind === 'ai_failed' ? esc(aiModelLabel(d) + ' · ' + (d.reasoning_effort || 'default') + ' 推理 · ' + Math.round(d.elapsed_ms / 1000) + ' 秒') : ''}</div>` +
         usageCard(d)
       : '';
-  return `<article data-event-key="${esc(a.id)}" data-feed-key="${esc(a.id)}" class="event ${bad ? 'event-error' : ''}"><div class="event-dot"></div><div class="event-content"><div class="event-heading"><b>${esc(title)}</b><time>${esc(date(a.time))}</time>${a.audit && ['manual_edit', 'manual_status', 'manual_ai_edit', 'merge'].includes(a.kind) ? `<button class="quiet" data-undo="${esc(a.id)}">撤销</button>` : ''}</div>${a.task_number != null ? `<div class="event-task">#${esc(a.task_number)} ${esc(a.task_title)}</div>` : ''}<div class="event-description">${esc(body)}${batch}</div>${tokenLine}${d.thread_id && ['codex', 'dsh'].includes(d.source?.driver) ? `<button class="quiet" data-analysis-session="${esc(d.thread_id)}" data-session-driver="${esc(d.source.driver)}">${d.source.driver === 'dsh' ? '在 DSH 查看会话' : '在 Codex 查看'} ↗</button>` : ''}${d.run_id && a.kind.startsWith('tool_call_') ? `<button data-tool-log-run="${esc(d.run_id)}">查看调用详情</button>` : ''}${d.request_id && !a.kind.startsWith('tool_call_') && a.kind !== 'ai_rejected' ? `<button class="quiet" data-trace="${esc(d.request_id)}">查看提示词与输出 ↗</button>` : ''}${a.audit ? changeRows(a) : ''}</div></article>`;
+  return `<article data-event-key="${esc(a.id)}" data-feed-key="${esc(a.id)}" class="event ${bad ? 'event-error' : ''}"><div class="event-dot"></div><div class="event-content"><div class="event-heading"><b>${esc(title)}</b><time>${esc(date(a.time))}</time>${a.audit && ['manual_edit', 'manual_status', 'manual_ai_edit', 'merge'].includes(a.kind) ? `<button class="quiet" data-undo="${esc(a.id)}">撤销</button>` : ''}</div>${a.task_number != null ? `<div class="event-task">#${esc(a.task_number)} ${esc(a.task_title)}</div>` : ''}<div class="event-description">${esc(body)}${batch}</div>${tokenLine}${d.thread_id && ['codex', 'dsh', 'opencode'].includes(d.source?.driver) ? `<button class="quiet" data-analysis-session="${esc(d.thread_id)}" data-session-driver="${esc(d.source.driver)}">在 ${handlingClient(d.source)} 查看 ↗</button>` : ''}${d.run_id && a.kind.startsWith('tool_call_') ? `<button data-tool-log-run="${esc(d.run_id)}">查看调用详情</button>` : ''}${d.request_id && !a.kind.startsWith('tool_call_') && a.kind !== 'ai_rejected' ? `<button class="quiet" data-trace="${esc(d.request_id)}">查看提示词与输出 ↗</button>` : ''}${a.audit ? changeRows(a) : ''}</div></article>`;
 }
 
 function logUsageContent() {

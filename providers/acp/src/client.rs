@@ -136,6 +136,11 @@ pub struct SessionInfo {
     pub model_value: Option<String>,
 }
 
+/// The provider and model advertised as a DSH pair or an OpenCode route.
+pub fn model_parts(value: &str) -> Option<(String, String)> {
+    serde_json::from_str(value).ok().or_else(|| value.split_once('/').map(|(p, m)| (p.into(), m.into())))
+}
+
 impl SessionInfo {
     fn replace_options(&mut self, options: Vec<ConfigOption>) {
         self.config_options = options;
@@ -151,19 +156,24 @@ impl SessionInfo {
     }
 
     pub fn effort_option(&self) -> Option<&ConfigOption> {
-        self.option("reasoning_effort")
+        self.config_options.iter().find(|opt| matches!(opt.id.as_str(), "reasoning_effort" | "effort"))
     }
 
     pub fn effort_choices(&self) -> &[ConfigChoice] {
         self.effort_option().map(|o| o.choices.as_slice()).unwrap_or_default()
     }
 
-    /// Model values are opaque; the bridge emits `JSON.stringify([provider, model])`.
+    /// DSH encodes a pair as JSON; OpenCode keeps the provider/model value verbatim.
     pub fn find_model_value(&self, provider: &str, model: &str) -> Option<String> {
+        if provider.is_empty() && self.model_option()?.choices.iter().any(|c| c.value == model) {
+            return Some(model.to_owned());
+        }
         let provider = if provider.is_empty() { self.current_model_route()?.0 } else { provider.into() };
-        let wanted = (provider, model.to_string());
-        let choices = &self.model_option()?.choices;
-        choices.iter().find(|c| serde_json::from_str(&c.value).ok() == Some(wanted.clone())).map(|c| c.value.clone())
+        self.model_option()?
+            .choices
+            .iter()
+            .find(|c| model_parts(&c.value).is_some_and(|(p, m)| p == provider && m == model))
+            .map(|c| c.value.clone())
     }
 
     pub fn find_effort_value(&self, effort: &str) -> Option<String> {
@@ -171,7 +181,7 @@ impl SessionInfo {
     }
 
     pub fn current_model_route(&self) -> Option<(String, String)> {
-        serde_json::from_str(self.model_value.as_deref()?).ok()
+        model_parts(self.model_value.as_deref()?)
     }
 }
 
@@ -355,6 +365,13 @@ impl AcpClient {
         Ok(self.remember(session_id, &response))
     }
 
+    pub fn delete_session(&self, session_id: &str, timeout: Duration) -> Result<(), ClientError> {
+        self.require("delete")?;
+        self.request("session/delete", json!({"sessionId": session_id}), timeout, &mut |_| {})?;
+        self.sessions.lock().unwrap().remove(session_id);
+        Ok(())
+    }
+
     pub fn close_session(&self, session_id: &str, timeout: Duration) -> Result<(), ClientError> {
         self.require("close")?;
         self.request("session/close", json!({"sessionId": session_id}), timeout, &mut |_| {})?;
@@ -430,10 +447,10 @@ impl AcpClient {
     }
 
     pub fn select_effort(&self, session_id: &str, effort: &str, timeout: Duration) -> Result<(), ClientError> {
-        let value = self
-            .with_session(session_id, |s| s.find_effort_value(effort))?
+        let (id, value) = self
+            .with_session(session_id, |s| Some((s.effort_option()?.id.clone(), s.find_effort_value(effort)?)))?
             .ok_or_else(|| ClientError::EffortNotAdvertised(effort.into()))?;
-        self.set_option(session_id, "reasoning_effort", value, timeout)
+        self.set_option(session_id, &id, value, timeout)
     }
 
     /// Send the caller's exact text (plus native images) as one prompt.

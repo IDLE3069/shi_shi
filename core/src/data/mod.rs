@@ -31,6 +31,7 @@ areas!(
     audit,
     config,
     credentials,
+    events,
     handling,
     kv,
     messages,
@@ -82,6 +83,8 @@ pub struct Db {
     jobs: mpsc::Sender<Job>,
     revision: Arc<watch::Sender<u64>>,
     pulse: Arc<watch::Sender<u64>>,
+    pub(crate) event_seq: Arc<watch::Sender<i64>>,
+    pub(crate) work_changed: Arc<watch::Sender<()>>,
 }
 
 impl Db {
@@ -105,6 +108,7 @@ impl Db {
         // Runs a previous process left open can no longer finish.
         tools::recover(&conn)?;
         archive::recover(&conn)?;
+        let seq = conn.query_row("SELECT coalesce(max(seq),0) FROM task_events", [], |r| r.get(0))?;
         let (jobs, inbox) = mpsc::channel::<Job>();
         std::thread::Builder::new().name("shishi-data".into()).spawn(move || {
             for job in inbox {
@@ -113,7 +117,13 @@ impl Db {
                 let _ = catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
             }
         })?;
-        Ok(Self { jobs, revision: Arc::new(watch::channel(0).0), pulse: Arc::new(watch::channel(0).0) })
+        Ok(Self {
+            jobs,
+            revision: Arc::new(watch::channel(0).0),
+            pulse: Arc::new(watch::channel(0).0),
+            event_seq: Arc::new(watch::channel(seq).0),
+            work_changed: Arc::new(watch::channel(()).0),
+        })
     }
 
     fn submit<R: Send + 'static>(
@@ -137,9 +147,28 @@ impl Db {
         Self::finish(self.submit(move |conn| f(conn)).await)
     }
 
+    fn transaction<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<R> + Send + 'static,
+    ) -> oneshot::Receiver<Result<(R, bool)>> {
+        let origin = crate::events::origin();
+        let seq = self.event_seq.clone();
+        self.submit(move |conn| {
+            crate::events::ORIGIN.sync_scope(origin, || {
+                events::PENDING.set(0);
+                let result = transact(conn, f)?;
+                let last = events::PENDING.get();
+                if last != 0 {
+                    seq.send_replace(last);
+                }
+                Ok(result)
+            })
+        })
+    }
+
     /// Run one business transaction and publish a revision only when rows changed.
     async fn write<R: Send + 'static>(&self, f: impl FnOnce(&Transaction) -> Result<R> + Send + 'static) -> Result<R> {
-        let (value, changed) = Self::finish(self.submit(move |conn| transact(conn, f)).await)?;
+        let (value, changed) = Self::finish(self.transaction(f).await)?;
         if changed {
             self.bump();
         }
@@ -156,7 +185,7 @@ impl Db {
         &self,
         f: impl FnOnce(&Transaction) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        let (value, changed) = Self::finish(self.submit(move |conn| transact(conn, f)).blocking_recv())?;
+        let (value, changed) = Self::finish(self.transaction(f).blocking_recv())?;
         if changed {
             self.bump();
         }

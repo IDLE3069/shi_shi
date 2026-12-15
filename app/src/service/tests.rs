@@ -42,7 +42,7 @@ fn channel_authenticates_routes_and_signals_after_reply() {
     let owners = Arc::new(Owners::default());
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
-    let handler: Arc<Handler> = Arc::new(|method, params| match method {
+    let handler: Arc<Handler> = Arc::new(|method, params, _, _| match method {
         "echo" => Ok(params),
         "update_install" => Ok(json!(true)),
         _ => Err("未知请求".into()),
@@ -51,20 +51,20 @@ fn channel_authenticates_routes_and_signals_after_reply() {
         start(data.clone(), owners.clone(), handler, Arc::new(move |s| tx.lock().unwrap().send(s).unwrap())).unwrap();
     let route = wire::probe(&root).unwrap().expect("route answers");
     let forged = wire::Route { token: "x".repeat(32), ..route.clone() };
-    assert!(wire::call(&forged, "backend.status", json!({})).and_then(wire::success).is_err());
-    assert_eq!(wire::success(wire::call(&route, "echo", json!({"a": 1})).unwrap()).unwrap()["a"], 1);
+    assert!(wire::call(&forged, "backend.status", json!({}), None).and_then(wire::success).is_err());
+    assert_eq!(wire::success(wire::call(&route, "echo", json!({"a": 1}), None).unwrap()).unwrap()["a"], 1);
     assert!(owners.cli(), "business calls register the CLI owner");
-    let error = wire::success(wire::call(&route, "pick", json!({})).unwrap()).unwrap_err();
+    let error = wire::success(wire::call(&route, "pick", json!({}), None).unwrap()).unwrap_err();
     assert!(error.contains("图形界面"));
-    assert_eq!(wire::success(wire::call(&route, "nope", json!({})).unwrap()).unwrap_err(), "未知请求");
-    wire::success(wire::call(&route, "ui.open", json!({})).unwrap()).unwrap();
+    assert_eq!(wire::success(wire::call(&route, "nope", json!({}), None).unwrap()).unwrap_err(), "未知请求");
+    wire::success(wire::call(&route, "ui.open", json!({}), None).unwrap()).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Signal::Show);
-    wire::success(wire::call(&route, "update_install", json!({})).unwrap()).unwrap();
+    wire::success(wire::call(&route, "update_install", json!({}), None).unwrap()).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Signal::Handoff);
-    let r = wire::success(wire::call(&route, "ui.close", json!({})).unwrap()).unwrap();
+    let r = wire::success(wire::call(&route, "ui.close", json!({}), None).unwrap()).unwrap();
     assert_eq!(r["closing"], false);
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Signal::Hide);
-    let r = wire::success(wire::call(&route, "backend.stop", json!({})).unwrap()).unwrap();
+    let r = wire::success(wire::call(&route, "backend.stop", json!({}), None).unwrap()).unwrap();
     assert_eq!(r["closing"], true);
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Signal::Shutdown);
     drop(service);

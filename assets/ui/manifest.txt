@@ -7,9 +7,12 @@ style styles/tasks.css
 style styles/handling.css
 style styles/settings.css
 style styles/pages.css
+style styles/markdown.css
+script vendor/prosemirror.js
 script scripts/motion.js
 script scripts/icons.js
 script scripts/core.js
+script scripts/markdown.js
 script scripts/page-feed.js
 script scripts/tasks.js
 script scripts/task-multi.js

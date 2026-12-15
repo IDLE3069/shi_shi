@@ -11,8 +11,11 @@ pub struct Fake {
     /// The turns run: text, cwd, model and effort.
     pub turns: Mutex<Vec<(String, String, String, String)>>,
     pub opened: Mutex<Vec<String>>,
+    pub api: Mutex<Vec<(String, String, Value)>>,
+    pub send_error: Mutex<bool>,
     pub composed: Mutex<Vec<(PathBuf, String)>>,
     pub projects_error: Mutex<bool>,
+    pub opencode_desktop: Mutex<bool>,
     /// A run blocks until released when set.
     pub hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
@@ -34,6 +37,23 @@ impl Backends for Backend {
     fn open(&self, _: &Connection, thread: &str) -> Result<()> {
         self.0.opened.lock().unwrap().push(thread.into());
         Ok(())
+    }
+    fn opencode(&self, _: &Connection, method: &str, path: &str, data: Value) -> Result<Value> {
+        if path == "/api/experimental/automation" && data["action"]["type"] == "shell" && data["sessionID"].is_null() {
+            crate::bail!("A shell action needs a session");
+        }
+        self.0.api.lock().unwrap().push((method.into(), path.into(), data));
+        if path.ends_with("/prompt") && *self.0.send_error.lock().unwrap() {
+            crate::bail!("发送失败");
+        }
+        Ok(match path {
+            "/api/session" => json!({"id":"ses_precheck"}),
+            "/api/experimental/automation" => json!({"id":"aut_precheck"}),
+            _ => Value::Null,
+        })
+    }
+    fn opencode_desktop(&self) -> bool {
+        *self.0.opencode_desktop.lock().unwrap()
     }
     fn compose(&self, cwd: &Path, prompt: &str) -> Result<()> {
         self.0.composed.lock().unwrap().push((cwd.into(), prompt.into()));

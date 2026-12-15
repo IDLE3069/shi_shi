@@ -9,6 +9,7 @@ pub mod archive;
 pub mod config;
 pub mod data;
 pub mod error;
+pub mod events;
 pub mod exec;
 pub mod handling;
 pub mod messages;
@@ -102,6 +103,7 @@ pub struct Ctx {
     pub analysis: analysis::Runtime,
     pub ai: ai::provider::Runtime,
     pub handling: handling::Runtime,
+    pub events: events::Waits,
 }
 
 impl Ctx {
@@ -137,6 +139,7 @@ impl Ctx {
             analysis: Default::default(),
             ai: Default::default(),
             handling: Default::default(),
+            events: Default::default(),
         })
     }
 }
@@ -158,6 +161,7 @@ pub fn methods() -> Vec<&'static str> {
         analysis::METHODS,
         ai::METHODS,
         handling::METHODS,
+        events::METHODS,
     ]
     .concat()
 }
@@ -205,6 +209,9 @@ pub async fn dispatch(ctx: &Arc<Ctx>, method: &str, params: Value) -> Result<Val
                 serde_json::json!({ "skipped": "该次 AI 分析已结束" })
             });
         }
+        "events_wait" if params.get("precheck").is_some() => {
+            return handling::precheck::wait(ctx, params).await;
+        }
         "state_version" => return Ok(ctx.db.revision().into()),
         "state" => return state::snapshot(ctx, &params).await,
         "ui_ready" => return Ok(true.into()),
@@ -218,7 +225,7 @@ pub async fn dispatch(ctx: &Arc<Ctx>, method: &str, params: Value) -> Result<Val
             }
         )*};
     }
-    route!(settings, sources, tools, prompts, tasks, archive, analysis, ai, handling);
+    route!(settings, sources, tools, prompts, tasks, archive, analysis, ai, handling, events);
     Err(Error::new("未知请求"))
 }
 
@@ -261,8 +268,7 @@ pub struct Runtime {
 type Reply = Box<dyn FnOnce(Result<Value>) + Send>;
 type Watcher = Box<dyn FnMut(u64) + Send>;
 enum Request {
-    Call(String, Value, Reply),
-    Cli(String, Value, Reply),
+    Call(String, Value, events::Origin, Option<std::net::TcpStream>, Reply),
     Watch(Watcher),
 }
 
@@ -287,11 +293,35 @@ impl Runtime {
                 while let Some(request) = rx.recv().await {
                     let ctx = shared.clone();
                     match request {
-                        Request::Call(method, params, reply) => {
-                            tokio::spawn(async move { reply(dispatch(&ctx, &method, params).await) });
-                        }
-                        Request::Cli(method, params, reply) => {
-                            tokio::spawn(async move { reply(dispatch_cli(&ctx, &method, params).await) });
+                        Request::Call(method, params, origin, peer, reply) => {
+                            let cli = origin.0 == "cli";
+                            tokio::spawn(events::ORIGIN.scope(origin, async move {
+                                let call = async {
+                                    if cli {
+                                        dispatch_cli(&ctx, &method, params).await
+                                    } else {
+                                        dispatch(&ctx, &method, params).await
+                                    }
+                                };
+                                let peer = peer
+                                    .map(|p| {
+                                        p.set_nonblocking(true)?;
+                                        tokio::net::TcpStream::from_std(p)
+                                    })
+                                    .transpose();
+                                let result = match peer {
+                                    Ok(Some(peer)) => {
+                                        let mut byte = [0];
+                                        tokio::select! {
+                                            result = call => result,
+                                            _ = peer.peek(&mut byte) => Err(Error::new("事件等待客户端已断开")),
+                                        }
+                                    }
+                                    Ok(None) => call.await,
+                                    Err(e) => Err(e.into()),
+                                };
+                                reply(result);
+                            }));
                         }
                         Request::Watch(mut changed) => {
                             let mut pulse = ctx.db.subscribe();
@@ -311,8 +341,8 @@ impl Runtime {
 
     /// Queue a request; `reply` runs on the executor thread when it ends.
     pub fn request(&self, method: String, params: Value, reply: impl FnOnce(Result<Value>) + Send + 'static) {
-        if let Err(e) = self.tx.send(Request::Call(method, params, Box::new(reply))) {
-            if let Request::Call(_, _, reply) = e.0 {
+        if let Err(e) = self.tx.send(Request::Call(method, params, ("gui", String::new()), None, Box::new(reply))) {
+            if let Request::Call(_, _, _, _, reply) = e.0 {
                 reply(Err(Error::new("后台已停止")));
             }
         }
@@ -327,12 +357,18 @@ impl Runtime {
 
     /// Await a request from synchronous code (tests, the window).
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
-        self.wait(|reply| Request::Call(method.into(), params, reply))
+        self.wait(|reply| Request::Call(method.into(), params, ("gui", String::new()), None, reply))
     }
 
     /// Await a console request, which notifies the tasks it changed.
-    pub fn call_cli(&self, method: &str, params: Value) -> Result<Value> {
-        self.wait(|reply| Request::Cli(method.into(), params, reply))
+    pub fn call_cli(
+        &self,
+        method: &str,
+        params: Value,
+        client: &str,
+        peer: Option<std::net::TcpStream>,
+    ) -> Result<Value> {
+        self.wait(|reply| Request::Call(method.into(), params, ("cli", client.into()), peer, reply))
     }
 
     fn wait(&self, request: impl FnOnce(Reply) -> Request) -> Result<Value> {
@@ -341,7 +377,7 @@ impl Runtime {
             let _ = tx.send(r);
         });
         if let Err(e) = self.tx.send(request(reply)) {
-            if let Request::Call(_, _, reply) | Request::Cli(_, _, reply) = e.0 {
+            if let Request::Call(_, _, _, _, reply) = e.0 {
                 reply(Err(Error::new("后台已停止")));
             }
         }

@@ -368,6 +368,7 @@ impl Executor {
         let id = uuid::Uuid::new_v4().to_string();
         jobs.insert(id.clone(), Slot::Running);
         let (exec, key) = (self.clone(), id.clone());
+        let work = crate::events::ORIGIN.scope(crate::events::origin(), work);
         tokio::spawn(async move {
             let result = tokio::spawn(work).await.unwrap_or_else(|_| Err(Error::new("后台操作异常终止，请查看日志")));
             exec.jobs.lock().unwrap().insert(key, Slot::Done(result));

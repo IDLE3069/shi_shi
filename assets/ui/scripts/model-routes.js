@@ -1,7 +1,8 @@
 // Model routing and catalogs shared by the AI settings controls.
 function modelChoice(kind) {
   const profiles = state.config.model_profiles;
-  if (profiles && Object.hasOwn(profiles, kind) && profiles[kind] === null)
+  if (kind === 'report' && profiles && !profiles.report) return { connection_id: '__review__' };
+  if (profiles && (profiles[kind] === null || (profiles[kind] && profiles[kind].connection_id === '__unconfigured_purpose__')))
     return { unconfigured: true, model: '', reasoning_effort: '' };
   return (
     profiles?.[kind] || {
@@ -40,8 +41,9 @@ const modelFields = [
     'cfg-review-model',
     'cfg-review-effort',
     '归档分析',
-    '生成工作报表、归档事项并维护归档记忆；不修改系统提示词。',
+    '归档事项并维护归档记忆。',
   ],
+  ['report', 'cfg-report-model', 'cfg-report-effort', '报表生成', '用于手动及定时生成的报表。'],
 ];
 let profileCatalogs = {},
   connectionSequence = 0,
@@ -52,6 +54,7 @@ const apiEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map((re
 const driverLabels = {
   codex: 'Codex CLI',
   dsh: 'DeepSeek Harness',
+  opencode: 'OpenCode',
   api: 'OpenAI兼容API',
 };
 function help(text) {
@@ -80,7 +83,9 @@ function connectionCard(c) {
 function extraConnectionFields() {
   return `<div id="ai-connections">${draftConnections().map(connectionCard).join('')}</div><button class="add-connection" data-ai-add>＋ 添加连接</button><div id="new-connection-editor"></div>`;
 }
-function connectionOptions(selected, connections = draftConnections()) {
+function connectionOptions(kind, selected) {
+  const connections = draftConnections().filter((c) => c.driver !== 'opencode' || c.models.length);
+  if (kind === 'report') connections.unshift({ id: '__review__', name: '沿用归档分析' });
   return (
     `<option value="__unselected__" ${selected === '__unselected__' || !connections.some((c) => c.id === selected) ? 'selected' : ''}>未配置</option>` +
     connections
@@ -96,7 +101,7 @@ function refreshConnectionOptions() {
     const el = $('#cfg-' + kind + '-connection');
     if (el) {
       const selected = el.value;
-      el.innerHTML = connectionOptions(selected);
+      el.innerHTML = connectionOptions(kind, selected);
       el.value = selected;
     }
   }
@@ -108,7 +113,7 @@ function modelProfileFields() {
   return `<div class="model-table-head"><span>用途</span><span>AI 接入</span><span>模型</span><span>强度</span></div>${modelFields
     .map(([kind, m, e, label, tip]) => {
       const c = modelChoice(kind);
-      return `<div class="model-profile" data-model-profile="${kind}"><b>${label}${help(tip)}</b><select aria-label="${label}接入" id="cfg-${kind}-connection" data-ai-route="${kind}" >${connectionOptions(c.unconfigured ? '__unselected__' : c.connection_id || '')}</select><select aria-label="${label}模型" id="${m}" ><option value="${esc(c.model || '')}">${esc(c.model || '选择模型')}</option></select><select aria-label="${label}强度" id="${e}" ><option value="${esc(c.reasoning_effort || '')}">${esc(c.reasoning_effort || 'default')}</option></select><span class="route-error" id="model-status-${kind}"></span></div>`;
+      return `<div class="model-profile" data-model-profile="${kind}"><b>${label}${help(tip)}</b><select aria-label="${label}接入" id="cfg-${kind}-connection" data-ai-route="${kind}" >${connectionOptions(kind, c.unconfigured ? '__unselected__' : c.connection_id || '')}</select><select aria-label="${label}模型" id="${m}" ><option value="${esc(c.model || '')}">${esc(c.model || '选择模型')}</option></select><select aria-label="${label}强度" id="${e}" ><option value="${esc(c.reasoning_effort || '')}">${esc(c.reasoning_effort || 'default')}</option></select><span class="route-error" id="model-status-${kind}"></span></div>`;
     })
     .join('')}`;
 }
@@ -129,26 +134,29 @@ function updateEfforts(preserve = false, only = '') {
       selectedConnection(kind)?.driver === 'api' && model?.reasoningEffortSupport !== 'declared'
         ? '供应商未声明强度能力；所选参数原样发送，不支持时会报错。'
         : '';
+    const defaultEffort = efforts.some((v) => v.reasoningEffort === 'default') ? 'default' : '';
     select.innerHTML =
-      '<option value="">default</option>' +
+      (defaultEffort ? '' : '<option value="">default</option>') +
       efforts.map(({ reasoningEffort: e }) => `<option value="${esc(e)}">${esc(e)}</option>`).join('');
     if (preserve && previous && !model) {
       select.insertAdjacentHTML('beforeend', `<option value="${esc(previous)}">${esc(previous)}</option>`);
       select.value = previous;
-    } else select.value = preserve && efforts.some((v) => v.reasoningEffort === previous) ? previous : '';
+    } else select.value = preserve && efforts.some((v) => v.reasoningEffort === previous) ? previous : defaultEffort;
   }
 }
 function loadModels() {
   profileCatalogs = {};
-  for (const [kind, m] of modelFields) {
+  for (const [kind, m, e] of modelFields) {
     const select = $('#' + m);
     if (!select) continue;
     const connection = selectedConnection(kind),
       catalog = connection?.models || [],
       previous = select.value;
+    const inherited = $('#cfg-' + kind + '-connection').value === '__review__';
+    select.disabled = $('#' + e).disabled = inherited;
     profileCatalogs[kind] = catalog;
     select.innerHTML =
-      '<option value="">未配置</option>' +
+      `<option value="">${inherited ? '沿用归档分析' : '未配置'}</option>` +
       modelLabels(catalog, connection?.name)
         .map(({ m, label }) => `<option value="${esc(m.model)}">${esc(label)}</option>`)
         .join('');

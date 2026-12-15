@@ -32,6 +32,8 @@ fn protected_audit(conn: &Connection) -> Result<BTreeSet<i64>> {
 /// Never removes audit rows the archive has not processed, nor the newest
 /// row (its seq would otherwise be reused and slip past the cursors).
 pub(crate) fn prune(conn: &Connection, days: u32, results: u32, at: i64) -> Result<bool> {
+    conn.execute("DELETE FROM task_events WHERE seq <= (SELECT coalesce(max(seq),0)-20000 FROM task_events)
+        AND seq < coalesce((SELECT min(seq) FROM task_events WHERE ts_ms>=?1),9223372036854775807)", [at - 30*time::DAY])?;
     let detail = at - i64::from(days) * time::DAY;
     let cutoff = at - i64::from(results) * time::DAY;
     let protected = protected_audit(conn)?;

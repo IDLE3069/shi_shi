@@ -1,0 +1,186 @@
+/* The read view and the editor use the same type scale and list spacing. */
+.md-body {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-soft);
+  font-size: var(--fs-body);
+  line-height: 1.75;
+}
+.md-body :is(p, blockquote, pre, ul, ol, hr, .md-section) {
+  margin: var(--sp-2) 0;
+}
+.md-body :is(h1, h2, h3, h4, h5, h6) {
+  color: var(--text);
+  font-size: var(--fs-body);
+  font-weight: 650;
+  line-height: var(--lh-body-large);
+  margin: var(--sp-4) 0 var(--sp-1);
+}
+.md-body :is(h1, h2) {
+  font-size: var(--fs-body-large);
+}
+.md-body strong {
+  color: var(--text);
+}
+.md-body :is(ul, ol) {
+  padding-inline-start: 1.6em;
+}
+.md-body li > :is(p, ul, ol) {
+  margin-block: var(--sp-1);
+}
+.md-body li::marker {
+  color: var(--text-muted);
+}
+.md-body blockquote {
+  padding-left: var(--sp-3);
+  border-left: var(--sp-1) solid var(--blue-line);
+  color: var(--text-secondary);
+}
+.md-body hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.md-body code,
+task-markdown textarea {
+  font-family: Consolas, 'Microsoft YaHei UI', monospace;
+}
+.md-body code {
+  background: var(--surface-sunken);
+  border-radius: var(--r-sm);
+  padding: 0 var(--sp-1);
+}
+.md-body pre {
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+  white-space: pre-wrap;
+}
+.md-body pre code {
+  padding: 0;
+}
+.md-body a {
+  text-underline-offset: 0.18em;
+}
+.md-body .md-section:not(:first-child),
+.description + .md-precheck {
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+}
+.md-body .md-precheck-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--blue-fg);
+}
+.md-body :first-child {
+  margin-top: 0;
+}
+.md-body :last-child {
+  margin-bottom: 0;
+}
+task-markdown {
+  display: block;
+  background: var(--surface-sunken);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+#f-description [data-md-section="ai-precheck"] {
+  display: none;
+}
+task-markdown:focus-within {
+  border-color: var(--line-hover);
+  border-bottom-color: var(--accent);
+}
+task-markdown .ProseMirror,
+.dialog task-markdown textarea {
+  position: relative;
+  display: block;
+  min-height: calc(6 * var(--lh-body));
+  max-height: 36vh;
+  padding: var(--sp-2) var(--sp-3);
+  overflow-y: auto;
+  outline: none;
+  border: 0;
+  box-shadow: none;
+  color: var(--text);
+  line-height: 1.65;
+  white-space: break-spaces;
+}
+.dialog task-markdown textarea {
+  height: 30vh;
+}
+.ProseMirror :is(pre, code) {
+  background: var(--surface-selected);
+}
+.ProseMirror .ProseMirror-selectednode {
+  outline: 1px solid var(--accent);
+}
+.ProseMirror img.ProseMirror-separator {
+  display: inline;
+  border: none;
+  margin: 0;
+}
+.md-tools,
+.md-link {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  background: var(--surface-raised);
+  padding: var(--sp-1) var(--sp-2);
+  border-bottom: 1px solid var(--hairline);
+}
+.md-tools {
+  flex-wrap: wrap;
+}
+.md-tools select,
+.md-tools button {
+  width: auto;
+  height: var(--control-h-sm);
+  min-width: var(--control-h-sm);
+  padding: 0 var(--sp-1);
+  font-size: var(--fs-body);
+  line-height: 1;
+}
+.md-tools select {
+  font-size: var(--fs-caption);
+  background: var(--surface-selected);
+  padding-inline: var(--sp-2);
+}
+.md-tools button {
+  display: grid;
+  place-items: center;
+}
+.md-tools button[aria-pressed="true"] {
+  --btn-fg: var(--blue-fg);
+  --btn-bg: var(--blue-bg);
+  --btn-hover: var(--blue-line);
+}
+.md-tools svg {
+  width: var(--fs-icon);
+  height: var(--fs-icon);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.md-tools button:last-child {
+  margin-left: auto;
+  padding-inline: var(--sp-2);
+  font-size: var(--fs-caption);
+}
+.md-tools.source-mode > :not(:last-child) {
+  display: none;
+}
+.dialog:has(task-markdown) .dialog-foot {
+  position: sticky;
+  bottom: calc(-1 * var(--sp-6));
+  z-index: 1;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  padding: var(--sp-3) var(--sp-6);
+  margin: var(--sp-3) calc(-1 * var(--sp-6)) calc(-1 * var(--sp-6));
+}

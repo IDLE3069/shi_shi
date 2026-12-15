@@ -106,7 +106,7 @@ impl Db {
         start: i64,
         days: u32,
     ) -> Result<ScanOutcome> {
-        self.write(move |tx| commit_scan(tx, results, start, days)).await
+        self.write(move |tx| crate::events::with_actor("scan", || commit_scan(tx, results, start, days))).await
     }
 
     pub async fn finish_scan(&self, at: i64) -> Result<()> {
@@ -115,7 +115,7 @@ impl Db {
 
     /// Store a range read of `source` unless its configuration changed.
     pub async fn commit_range(&self, source: Source, rows: Vec<Message>, days: u32) -> Result<usize> {
-        self.write(move |tx| {
+        self.write(move |tx| crate::events::with_actor("scan", || {
             let current = get(tx, &source.id)?;
             if current.map(|s| s.updated) != Some(source.updated) {
                 bail!("来源配置已变化，请重试");
@@ -132,7 +132,7 @@ impl Db {
             kv::bump(tx, REVISION)?;
             kv::set(tx, "last_scan_finished_at", &now())?;
             Ok(count)
-        })
+        }))
         .await
     }
 
@@ -363,6 +363,7 @@ pub(crate) fn reconcile_withdrawals(conn: &Connection) -> Result<()> {
     if affected.is_empty() {
         return Ok(());
     }
+    let before = super::tasks::select(conn, "id IN (SELECT value FROM json_each(?1))", [json!(affected).to_string()])?;
     conn.execute("DELETE FROM task_evidence WHERE message_id IN (SELECT id FROM messages WHERE withdrawn = 1)", [])?;
     // Without evidence left a model task is cancelled and a manual one kept;
     // with evidence left only a completion is reopened.
@@ -379,6 +380,10 @@ pub(crate) fn reconcile_withdrawals(conn: &Connection) -> Result<()> {
          WHERE id IN (SELECT value FROM json_each(?1))",
         params![json!(affected).to_string(), now()],
     )?;
+    for old in before {
+        let task = super::tasks::get(conn, &old.id)?.unwrap();
+        super::events::record(conn, Some(&old), &task, now())?;
+    }
     Ok(())
 }
 

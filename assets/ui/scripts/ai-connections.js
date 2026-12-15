@@ -78,6 +78,8 @@ function connectionTypeChanged(clear = true) {
     connectionEditor.models = [];
     connectionEditor.catalog = [];
     connectionEditor.request++;
+    f.querySelector('[data-ai-path]').value = '';
+    if (f.querySelector('[data-ai-driver]').value === 'opencode') void detectConnection();
     renderConnectionModels();
   }
   void checkWorkspacePlugin();
@@ -277,8 +279,8 @@ async function saveConnectionEditor() {
   if (!editor || editor.saving) return;
   const connection = connectionDraft();
   if (!connection.name) throw Error('请输入连接名称');
-  if (!connection.models.length) throw Error('请至少勾选一个模型；可先刷新模型或手动添加');
-  if ((connection.driver === 'api' && !connection.base_url) || (connection.driver !== 'api' && !connection.executable))
+  if (connection.driver !== 'opencode' && !connection.models.length) throw Error('请至少勾选一个模型；可先刷新模型或手动添加');
+  if ((connection.driver === 'api' && !connection.base_url) || (['codex', 'dsh'].includes(connection.driver) && !connection.executable))
     throw Error('请填写连接地址或程序路径');
   editor.saving = true;
   editor.request++;
@@ -466,7 +468,7 @@ async function detectConnection() {
     const data = await rpc('detect', { driver: c.driver, saved: original });
     if (!request.unchanged()) return;
     const rows =
-      c.driver === 'dsh' ? data.candidates || [] : data.codex ? [{ path: data.codex, label: 'Codex CLI' }] : [];
+      c.driver !== 'codex' ? data.candidates : data.codex ? [{ path: data.codex, label: 'Codex CLI' }] : [];
     const select = $('[data-ai-candidates]');
     select.hidden = rows.length < 2 && !original;
     select.innerHTML =

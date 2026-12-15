@@ -29,7 +29,7 @@ async function renderSettings() {
  <div class="compact-setting-row">${toggle('cfg-enabled', '增量消息扫描', c.enabled, '按间隔读取新增消息；关闭后自动分析和提前触发也暂停。')}${number('cfg-interval', '扫描间隔', c.interval_minutes, 1, 120, '分钟')}</div>
  <div class="compact-setting-row">${toggle('cfg-ai', '自动分析', c.auto_ai, '到达分析间隔或有效输入预算的 80% 时分析，没有消息不调用。')}${number('cfg-analysis-interval', '分析间隔', c.analysis_interval_minutes, 1, 1440, '分钟')}${toggle('cfg-message-filter', '可提前触发', c.message_filter_enabled, '自动分析开启时，由独立模型判断新消息是否需要提前分析；不删除消息、不推进分析进度。关闭上级时暂停，保留原选择。')}</div>
  <div class="compact-setting-row">${toggle('cfg-analysis-related', '仅分析相关消息', c.analysis_related_only, '开启：仅分析私聊、你发送或被 @ 的消息，以及已有事项关联会话中的消息。关闭：分析全部增量消息。')}</div>
- <div class="compact-setting-row automation-limits">${number('cfg-analysis-lookback', '积压消息保留', c.analysis_lookback_hours, 1, 87600, '小时', '只分析此时间范围内的积压消息；更早消息仍可补查，原始消息按数据保留期限清理。')}${number('cfg-ai-timeout', 'AI调用超时', c.ai_timeout_seconds, 30, 1800, '秒', 'Codex、DSH、API 的分析请求共用。包含工具调用及格式纠正；上游网关仍可能提前超时。')}</div>
+ <div class="compact-setting-row automation-limits">${number('cfg-analysis-lookback', '积压消息保留', c.analysis_lookback_hours, 1, 87600, '小时', '只分析此时间范围内的积压消息；更早消息仍可补查，原始消息按数据保留期限清理。')}${number('cfg-ai-timeout', 'AI调用超时', c.ai_timeout_seconds, 30, 1800, '秒', 'Codex、DSH、OpenCode和API的分析请求共用。包含工具调用及格式纠正；上游网关仍可能提前超时。')}</div>
  </div><div class="automation-side"><div class="automation-usage">${head('用量保护', '消息按输入预算分批；超限时缩减消息和事项，仍超限则暂停自动分析等待处理。汉字、字母和数字各算1字。')}
  <div class="compact-setting-row">${number('cfg-budget', '每日调用', c.daily_calls, 0, 500, '次', '0 表示暂停受此额度限制的 AI 调用；过滤用量单列。')}${number('cfg-input-limit', '单次输入', c.max_input_chars, 5000, 200000, '字', '汉字、字母和数字各算1字，标点和空白不计。')}${number('cfg-context-limit', '续轮累计上限', c.retrieval_budget_chars, 4000, 1000000, '字', '补查结果、命令结果和模型续轮附文共用此额度，与首轮输入分开计算。额度不足时告知 AI 调整或基于已有资料完成；纠错提示不计入。')}</div></div>
  <div class="automation-work">${head('工作时间', '下班汇总并归档。报表在定时事项中设置。支持跨夜；忙碌时排队，重启后未完成归档记为失败，等待手动处理。错过时点不补跑。日历与加班可在顶部工作状态调整。')}
@@ -128,7 +128,8 @@ function settingBatch(el) {
       throw Error('请为' + label + '选择有效模型');
     patch = {
       model_profiles: {
-        [kind]: connection && model ? { connection_id: connection.id, model, reasoning_effort: effort } : null,
+        [kind]: connection && model ? { connection_id: connection.id, model, reasoning_effort: effort }
+          : kind === 'report' && values['cfg-report-connection'] !== '__review__' ? { connection_id: '__unconfigured_purpose__' } : null,
       },
     };
   } else {

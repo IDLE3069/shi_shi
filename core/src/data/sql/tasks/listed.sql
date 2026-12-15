@@ -9,7 +9,7 @@
         deferred_until, archived, merged_into, status_changed_at, updated, level_rank,
         task_focus(archived, merged_into, status, deferred_until, blocker, waiting_for, ?1) AS focus
     FROM ranked r
-    WHERE (?7 = '' OR has_text(title || ' ' || description || ' ' || blocker || ' #' || number, ?7))
+    WHERE (?7 = '' OR has_text(title || ' ' || description || ' ' || ai_precheck || ' ' || blocker || ' #' || number, ?7))
         AND NOT EXISTS (
             SELECT 1 FROM json_each(?8) f
             WHERE f.type = 'array' AND json_array_length(f.value) > 0 AND NOT EXISTS (

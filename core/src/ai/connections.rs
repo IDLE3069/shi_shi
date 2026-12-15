@@ -34,7 +34,7 @@ pub fn validate_connections(config: &Config) -> Result<()> {
         }
         if c.name.trim().is_empty()
             || c.name.chars().count() > 80
-            || (c.driver != "api" && c.executable.trim().is_empty())
+            || (!matches!(c.driver.as_str(), "api" | "opencode") && c.executable.trim().is_empty())
         {
             bail!("请填写 AI 连接名称和程序路径（名称最多 80 字）");
         }
@@ -52,7 +52,7 @@ pub fn validate_connections(config: &Config) -> Result<()> {
         match c.driver.as_str() {
             "codex" => super::codex::validate(&choice.reasoning_effort),
             "api" => super::api::validate(&c, &choice.model),
-            "dsh" => super::dsh::validate(&c, &choice.model),
+            "opencode" | "dsh" => super::dsh::validate(&c, &choice.model),
             _ => Err(unsupported(&c)),
         }
         .map_err(Error)?;
@@ -88,12 +88,18 @@ fn referenced(c: &Config, id: &str) -> bool {
 /// unconfigured instead of silently falling back to another connection.
 fn clear_routes(config: &mut Config, id: &str) {
     let matching = ["message_filter", "classify", "archive"].map(|kind| config.model_choice(kind).connection_id == id);
+    let clear_report = config.model_choice("report").connection_id == id;
     let base = config.model_choice("classify");
     let p = config.model_profiles.get_or_insert_with(|| crate::config::ModelProfiles {
         filter: Some(base.clone()),
         analysis: Some(base.clone()),
         review: Some(base),
+        report: None,
     });
+    if clear_report && p.report.is_some() {
+        p.report =
+            Some(crate::config::ModelChoice { connection_id: UNCONFIGURED_CONNECTION.into(), ..Default::default() });
+    }
     for (choice, matching) in [&mut p.filter, &mut p.analysis, &mut p.review].into_iter().zip(matching) {
         if matching {
             *choice = None;
@@ -102,7 +108,17 @@ fn clear_routes(config: &mut Config, id: &str) {
 }
 
 fn parse_connection(value: &Value) -> Result<AiConnection> {
-    serde_json::from_value(value.clone()).map_err(|e| Error(e.to_string()))
+    let mut c: AiConnection = serde_json::from_value(value.clone())?;
+    if c.driver == "opencode"
+        && Path::new(&c.executable).file_name().is_some_and(|name| name.eq_ignore_ascii_case("OpenCode.exe"))
+    {
+        if let Some(desktop) =
+            windows::opencode_desktop().filter(|d| launcher_identity(d) == launcher_identity(Path::new(&c.executable)))
+        {
+            c.executable = desktop.with_file_name("resources").join("opencode-cli.exe").to_string_lossy().into_owned();
+        }
+    }
+    Ok(c)
 }
 
 /// Remove a credential reference; a failure leaves only an unused entry.
@@ -117,7 +133,7 @@ pub async fn connection_models(ctx: &Arc<Ctx>, p: &Value) -> Result<Value> {
     let root = ctx.root.clone();
     match c.driver.as_str() {
         "codex" => return blocking(|| super::codex::list_models().map_err(Error)).await,
-        "dsh" => return blocking(move || super::dsh::models(&c, &root).map_err(Error)).await,
+        "opencode" | "dsh" => return blocking(move || super::dsh::models(&c, &root).map_err(Error)).await,
         "api" => {}
         _ => bail!("{}", unsupported(&c)),
     }
@@ -142,14 +158,16 @@ enum Plan {
 
 fn plan(snapshot: &Config, p: &Value) -> Result<Plan> {
     let mut c = parse_connection(&p["connection"])?;
-    validate_catalog(&c.models)?;
+    if c.driver != "opencode" || !c.models.is_empty() {
+        validate_catalog(&c.models)?;
+    }
     if c.name.trim().is_empty() || c.name.chars().count() > 80 || c.id.len() > 100 {
         bail!("请填写连接名称（最多 80 字）");
     }
     backend(&c).map_err(Error)?;
     if c.driver == "api" {
         shishi_api::Endpoint::parse(&c.base_url).map_err(Error)?;
-    } else if c.executable.trim().is_empty() {
+    } else if c.executable.trim().is_empty() && !(c.driver == "opencode" && windows::opencode_desktop().is_some()) {
         bail!("请选择程序路径");
     }
     if c.id.is_empty() && c.driver != "codex" {
@@ -164,12 +182,12 @@ fn plan(snapshot: &Config, p: &Value) -> Result<Plan> {
             bail!("连接已被修改，请重新打开编辑");
         }
     }
-    if previous.is_none() && c.driver == "dsh" {
+    if previous.is_none() && matches!(c.driver.as_str(), "dsh" | "opencode") {
         let identity = launcher_identity(Path::new(&c.executable));
         if let Some(existing) = next
             .ai_connections
             .iter()
-            .find(|old| old.driver == "dsh" && launcher_identity(Path::new(&old.executable)) == identity)
+            .find(|old| old.driver == c.driver && launcher_identity(Path::new(&old.executable)) == identity)
         {
             return Ok(Plan::Reused(json!({"connection":existing,"config":next,"reused":true})));
         }
@@ -322,9 +340,25 @@ pub fn detect_dsh(saved: &str) -> Value {
     json!({"candidates":result})
 }
 
+pub fn detect_opencode(saved: &str) -> Value {
+    let desktop = windows::opencode_desktop();
+    let bundled = desktop.as_ref().and_then(|p| p.parent()).map(|p| p.join("resources/opencode-cli.exe"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let names: &[&str] = if cfg!(windows) { &["opencode.exe", "opencode.cmd"] } else { &["opencode"] };
+    let cli = std::iter::once(PathBuf::from(saved))
+        .chain(bundled)
+        .chain(std::env::split_paths(&path).flat_map(|p| names.iter().map(move |name| p.join(name))))
+        .find(|p| p.is_file() && !desktop.as_ref().is_some_and(|d| launcher_identity(d) == launcher_identity(p)));
+    json!({"candidates":cli.map(|p| json!({"path":p,"label":"OpenCode"})).into_iter().collect::<Vec<_>>()})
+}
+
 #[cfg(not(windows))]
-mod windows {
+pub(crate) mod windows {
     use std::path::{Path, PathBuf};
+
+    pub fn opencode_desktop() -> Option<PathBuf> {
+        None
+    }
 
     pub fn install_locations() -> Vec<PathBuf> {
         Vec::new()
@@ -337,7 +371,7 @@ mod windows {
 
 /// Uninstall registry and file version resources for DSH discovery.
 #[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -371,6 +405,16 @@ mod windows {
         let mut units = vec![0u16; size as usize / 2 + 1];
         let mut size = units.len() as u32 * 2;
         (get(units.as_mut_ptr(), &mut size) == ERROR_SUCCESS).then(|| text(&units))
+    }
+
+    pub fn opencode_desktop() -> Option<PathBuf> {
+        let key = wide(r"opencode\shell\open\command");
+        let line = value(windows_sys::Win32::System::Registry::HKEY_CLASSES_ROOT, key.as_ptr(), "")?;
+        let path = match line.trim_start().strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"')?.0,
+            None => line.split_whitespace().next()?,
+        };
+        Path::new(path).is_file().then(|| PathBuf::from(path))
     }
 
     /// `InstallLocation` of every uninstall entry named like `*DeepSeek*Harness*`.
@@ -461,20 +505,42 @@ pub async fn status(ctx: &Arc<Ctx>, p: &Value) -> Result<Value> {
     match connection.driver.as_str() {
         "api" => super::api::status(&ctx.db, &connection).await.map_err(Error),
         "codex" => Ok(super::codex::status()),
+        "opencode" => {
+            let ready = Path::new(&connection.executable).is_file();
+            Ok(
+                json!({"ready":ready,"desktop":windows::opencode_desktop().is_some(),"status":if ready { "已找到OpenCode CLI" } else { "请选择OpenCode CLI以使用后台分析" }}),
+            )
+        }
         "dsh" => blocking(move || super::dsh::status(&connection, &root).map_err(Error)).await,
         _ => bail!("{}", unsupported(&connection)),
     }
 }
 
-/// `analysis_session_open`: only Codex sessions open automatically.
+pub(crate) fn open_opencode_session(thread: &str) -> std::result::Result<(), String> {
+    if !thread.starts_with("ses")
+        || !(4..=256).contains(&thread.len())
+        || thread.contains("..")
+        || !thread.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err("无效OpenCode会话编号".into());
+    }
+    if crate::process::shell_open(&format!("opencode://session/{thread}")) {
+        return Ok(());
+    }
+    Err("无法打开OpenCode，请确认已安装桌面端".into())
+}
+
+/// Desktop session links carry the client-specific session id.
 pub fn open_session(p: &Value) -> Result<Value> {
     let driver = p["driver"].as_str().unwrap_or("");
     let thread = p["thread_id"].as_str().ok_or_else(|| Error::new("缺少会话编号"))?;
-    uuid::Uuid::parse_str(thread).map_err(|_| Error::new("无效会话编号"))?;
-    if driver != "codex" {
-        bail!("此接入不支持自动打开会话，请在对应客户端按会话编号查看");
+    match driver {
+        "opencode" => open_opencode_session(thread),
+        "codex" => super::codex::open_session(thread),
+        _ if uuid::Uuid::parse_str(thread).is_err() => bail!("无效会话编号"),
+        _ => bail!("此接入不支持自动打开会话，请在对应客户端按会话编号查看"),
     }
-    super::codex::open_session(thread).map_err(Error)?;
+    .map_err(Error)?;
     Ok(json!(true))
 }
 

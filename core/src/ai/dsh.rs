@@ -1,7 +1,5 @@
-//! The DSH (DeepSeek Harness) driver: model
-//! discovery and readiness through the user's launcher, and analysis rounds
-//! in one restricted ACP process per request ([`super::native`] owns the
-//! tool loop). Handling sessions (`DshAgent`) belong to the handling domain.
+//! DSH and OpenCode model discovery and restricted ACP analysis rounds.
+//! The native tool loop owns one process per request.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,7 +32,7 @@ pub(crate) fn job(root: &Path, area: &str) -> Result<JobCleanup, String> {
     Ok(JobCleanup(dir))
 }
 
-pub struct Dsh;
+pub struct Acp;
 
 /// The user's Harness home (`DSH_HOME`, else `%USERPROFILE%\.dsh`).
 pub fn home() -> Result<PathBuf, String> {
@@ -85,6 +83,13 @@ fn usage(value: Option<shishi_acp::TokenUsage>) -> Value {
 /// session's current provider.
 pub(crate) fn model_route(value: &str) -> (String, String) {
     serde_json::from_str(value).unwrap_or_else(|_| (String::new(), value.into()))
+}
+
+/// Only the per-request project gets this agent. The desktop keeps its own configuration.
+fn opencode_launch(connection: &AiConnection, dir: &Path) -> Result<AcpLaunch, String> {
+    fs::write(dir.join("opencode.json"), include_bytes!("../../../config/opencode-analysis.json"))
+        .map_err(|e| e.to_string())?;
+    Ok(AcpLaunch::new(&connection.executable).arg("acp").cwd(dir))
 }
 
 fn readiness(c: &AiConnection, job: &Path, workdir: &Path) -> Result<shishi_acp::dsh::ReadinessConfig, String> {
@@ -165,7 +170,7 @@ fn with_deadline<T>(
 
 fn error_message(raw: &str) -> String {
     if raw.contains("unsupported stop reason refusal") || raw.ends_with("acceptable result: refusal") {
-        format!("供应商拒答：DSH 收到 refusal 结束信号，未应用本次结果。原始错误：{raw}")
+        format!("供应商拒答：收到 refusal 结束信号，未应用本次结果。原始错误：{raw}")
     } else {
         raw.into()
     }
@@ -178,24 +183,29 @@ struct AnalysisProcess {
     client: AcpClient,
     cleanup: JobCleanup,
     workdir: PathBuf,
-    dsh_home: PathBuf,
+    dsh_home: Option<PathBuf>,
 }
 
 impl AnalysisProcess {
-    fn prepare(c: &AiConnection, r: &Job, dsh_home: PathBuf) -> Result<Self, String> {
+    fn prepare(c: &AiConnection, r: &Job) -> Result<Self, String> {
         let (cancel, deadline) = (r.flag(), r.deadline);
         remaining(cancel, deadline)?;
         validate(c, &r.route.model)?;
         let cleanup = job(&r.root, "ai-work")?;
-        let workdir = super::prompt::analysis_workdir(&r.root, &r.config).map_err(|e| e.0)?;
-        fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
-        let profile = materialize_profile(&cleanup.0.join("profile"), &dsh_home)?;
-        let readiness = profile.readiness(Path::new(&c.executable), &dsh_home, &workdir);
-        shishi_acp::dsh::check_readiness_until(&readiness, deadline, cancel)
-            .map_err(|e| remaining(cancel, deadline).err().unwrap_or_else(|| e.guidance(&readiness)))?;
-        remaining(cancel, deadline)?;
-        let launch = profile.analysis_launch(Path::new(&c.executable), &workdir, &dsh_home);
-        let launch = console_safe_launch(launch, &cleanup.0)?;
+        let (launch, workdir, dsh_home) = if c.driver == "opencode" {
+            (opencode_launch(c, &cleanup.0)?, cleanup.0.clone(), None)
+        } else {
+            let home = home()?;
+            let workdir = super::prompt::analysis_workdir(&r.root, &r.config).map_err(|e| e.0)?;
+            fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
+            let profile = materialize_profile(&cleanup.0.join("profile"), &home)?;
+            let readiness = profile.readiness(Path::new(&c.executable), &home, &workdir);
+            shishi_acp::dsh::check_readiness_until(&readiness, deadline, cancel)
+                .map_err(|e| remaining(cancel, deadline).err().unwrap_or_else(|| e.guidance(&readiness)))?;
+            remaining(cancel, deadline)?;
+            let launch = profile.analysis_launch(Path::new(&c.executable), &workdir, &home);
+            (console_safe_launch(launch, &cleanup.0)?, workdir, Some(home))
+        };
         let client = AcpClient::spawn(&launch, PermissionPolicy::DenyAll).map_err(|e| e.to_string())?;
         with_deadline(&client, cancel, deadline, || {
             client.initialize(RPC.min(remaining(cancel, deadline)?)).map_err(initialize_failed)
@@ -216,10 +226,12 @@ impl AnalysisProcess {
             schema: round.schema.clone(),
             prompt: round.prompt.into(),
             images: round.images.to_vec(),
-            workdir: self.workdir.clone(),
+            // OpenCode binds a submit server to its directory for the lifetime of the process.
+            workdir: if self.dsh_home.is_none() { job.clone() } else { self.workdir.clone() },
             app_exe: std::env::current_exe().map_err(|e| e.to_string())?,
             model: Some((provider, model)),
             effort: (!r.route.effort.is_empty()).then(|| r.route.effort.clone()),
+            required_mode: (r.route.connection.driver == "opencode").then_some("shishi-analysis"),
         };
         let prepared = shishi_acp::submit::prepare(&job.join("submit"), &spec).map_err(|e| e.to_string())?;
         let result = with_deadline(&self.client, cancel, deadline, || {
@@ -258,8 +270,10 @@ impl AnalysisProcess {
             }
             let tokens = usage(accepted.prompt.usage);
             event(Event::Usage(tokens.clone()));
-            if let Err(error) = shishi_acp::workspace::publish(&self.dsh_home, &accepted.session_id) {
-                event(Event::VisibilityIssue { thread_id: accepted.session_id.clone(), error });
+            if let Some(home) = &self.dsh_home {
+                if let Err(error) = shishi_acp::workspace::publish(home, &accepted.session_id) {
+                    event(Event::VisibilityIssue { thread_id: accepted.session_id.clone(), error });
+                }
             }
             let value = accepted.value;
             if let Some(dir) = round.trace {
@@ -278,14 +292,13 @@ impl AnalysisProcess {
 /// disconnect; tools are never replayed.
 struct Process<'c> {
     connection: &'c AiConnection,
-    home: PathBuf,
     current: Option<AnalysisProcess>,
 }
 
 impl Rounds for Process<'_> {
     fn round(&mut self, request: &Job, round: Round<'_>, event: &mut dyn FnMut(Event)) -> Reply {
         if self.current.is_none() {
-            self.current = Some(AnalysisProcess::prepare(self.connection, request, self.home.clone())?);
+            self.current = Some(AnalysisProcess::prepare(self.connection, request)?);
         }
         let process = self.current.as_ref().unwrap();
         let result = process.analyze(request, &round, event);
@@ -296,22 +309,33 @@ impl Rounds for Process<'_> {
     }
 }
 
-impl Driver for Dsh {
+impl Driver for Acp {
     fn analyze(&self, job: &Job, context: Option<&mut dyn Context>, event: &mut dyn FnMut(Event)) -> Reply {
         remaining(job.flag(), job.deadline)?;
-        let mut process = Process { connection: &job.route.connection, home: home()?, current: None };
-        native::analyze(job, context, event, "DSH", &mut process)
+        let mut process = Process { connection: &job.route.connection, current: None };
+        let label = if process.connection.driver == "opencode" { "OpenCode" } else { "DSH" };
+        native::analyze(job, context, event, label, &mut process)
     }
 }
 
 /// The model catalog the launcher advertises.
 pub fn models(c: &AiConnection, root: &Path) -> Result<Value, String> {
-    let readiness = status(c, root).map_err(|e| format!("就绪检查失败：{e}"))?;
-    if readiness["ready"] != true {
-        return Err(readiness["status"].as_str().unwrap_or("Harness 未就绪").into());
-    }
-    let (client, _profile) = discovery_client(c, root, root)?;
-    let session = client.new_session(root, &[], RPC).map_err(|e| format!("ACP session/new 失败：{e}"))?;
+    let opencode = c.driver == "opencode";
+    let (client, profile) = if opencode {
+        let profile = job(root, "tmp")?;
+        let launch = opencode_launch(c, &profile.0)?;
+        let client = AcpClient::spawn(&launch, PermissionPolicy::DenyAll).map_err(|e| e.to_string())?;
+        client.initialize(RPC).map_err(initialize_failed)?;
+        (client, profile)
+    } else {
+        let readiness = status(c, root).map_err(|e| format!("就绪检查失败：{e}"))?;
+        if readiness["ready"] != true {
+            return Err(readiness["status"].as_str().unwrap_or("Harness 未就绪").into());
+        }
+        discovery_client(c, root, root)?
+    };
+    let cwd = if opencode { profile.0.as_path() } else { root };
+    let session = client.new_session(cwd, &[], RPC).map_err(|e| format!("ACP session/new 失败：{e}"))?;
     let efforts = |choices: &[shishi_acp::client::ConfigChoice]| {
         choices
             .iter()
@@ -325,21 +349,32 @@ pub fn models(c: &AiConnection, root: &Path) -> Result<Value, String> {
             let choices =
                 client.model_efforts(&session, m, RPC).map_err(|e| format!("读取模型{}的推理强度失败：{e}", m.name))?;
             models.push(json!({"model":m.value,"displayName":m.name,"providerName":m.group,
-                "provider":serde_json::from_str::<(String, String)>(&m.value).ok().map(|r| r.0),
+                "provider":shishi_acp::client::model_parts(&m.value).map(|r| r.0),
                 "supportedReasoningEfforts":efforts(&choices)}));
         }
     }
     let current = session.current_model_route();
+    if opencode {
+        client.delete_session(&session.session_id, RPC).map_err(|e| e.to_string())?;
+    }
     client.shutdown();
     Ok(
         json!({"models":models,"efforts":efforts(session.effort_choices()),"current":current.map(|(p,m)|json!({"provider":p,"model":m}))}),
     )
 }
 
-/// A DSH route needs the launcher and a model.
+/// A background ACP route needs the launcher and a model.
 pub fn validate(c: &AiConnection, model: &str) -> Result<(), String> {
     if !Path::new(&c.executable).is_file() {
-        return Err("未找到桌面 Harness 启动器，请选择新版 dsh.cmd".into());
+        return Err(if c.driver == "opencode" {
+            "未找到OpenCode CLI，请在AI接入中重新检测"
+        } else {
+            "未找到桌面 Harness 启动器，请选择新版 dsh.cmd"
+        }
+        .into());
+    }
+    if c.driver == "opencode" && !c.models.iter().any(|m| m["model"] == model) {
+        return Err("请在AI接入中勾选此OpenCode模型".into());
     }
     if model.is_empty() {
         return Err("请填写 Harness 模型编号".into());

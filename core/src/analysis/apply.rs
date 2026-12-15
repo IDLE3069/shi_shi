@@ -102,7 +102,7 @@ pub fn materialize(action: &Value, old: Option<&Task>) -> std::result::Result<Ta
                 chrono::DateTime::parse_from_rfc3339(value).map_err(|_| "延后时间无效")?.timestamp_millis()
             };
         } else {
-            *task.text_field_mut(key).ok_or("AI 字段重复或无效")? = value.into();
+            task.set_ai_text(key, value)?;
             if key == "summary" {
                 task.summary_fallback = false;
             }

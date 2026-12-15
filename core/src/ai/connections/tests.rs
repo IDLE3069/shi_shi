@@ -170,7 +170,11 @@ fn validate_connections_checks_connections_then_routes() {
 }
 
 #[test]
-fn session_open_accepts_only_codex_uuids() {
+fn session_open_validates_the_driver_and_its_session_id() {
+    assert_eq!(
+        open_session(&json!({"driver":"opencode","thread_id":"ses_bad/extra"})).unwrap_err().0,
+        "无效OpenCode会话编号"
+    );
     assert_eq!(open_session(&json!({})).unwrap_err().0, "缺少会话编号");
     assert_eq!(open_session(&json!({"thread_id":"x"})).unwrap_err().0, "无效会话编号");
     let thread = uuid::Uuid::new_v4().to_string();
