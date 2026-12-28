@@ -19,6 +19,8 @@ pub struct Args {
     pub root: Option<PathBuf>,
     /// Serve the CLI without showing the window.
     pub background: bool,
+    /// Login launch: stay quiet in the tray until the user opens the window.
+    pub autostart: bool,
     /// Started as a desktop owner that the CLI also owns (restart only).
     pub cli_owner: bool,
     pub no_jobs: bool,
@@ -31,6 +33,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         mode: Mode::Desktop,
         root: None,
         background: false,
+        autostart: false,
         cli_owner: false,
         no_jobs: false,
         no_auto_update: false,
@@ -47,6 +50,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--apply-update" => out.mode = Mode::ApplyUpdate(value("--apply-update")?),
             "--data-transfer" => out.mode = Mode::DataTransfer(value("--data-transfer")?),
             "--background" => out.background = true,
+            "--autostart" => out.autostart = true,
             "--cli-owner" => out.cli_owner = true,
             "--no-background-jobs" => out.no_jobs = true,
             "--no-auto-update" => out.no_auto_update = true,

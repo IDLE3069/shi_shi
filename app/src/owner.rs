@@ -48,7 +48,13 @@ pub fn start(args: Args, root: PathBuf, data: PathBuf) -> Result<Option<Arc<Owne
     // A restarting owner may still hold the lock for a moment; the running
     // one may still be publishing its route. Only idempotent ownership
     // requests are forwarded, never business calls.
-    let method = if args.background { "backend.start" } else { "ui.open" };
+    let method = if args.background {
+        "backend.start"
+    } else if args.autostart {
+        "backend.status"
+    } else {
+        "ui.open"
+    };
     let deadline = Instant::now() + Duration::from_secs(20);
     while lock.try_lock().is_err() {
         if let Ok(Some(route)) = wire::probe(&root) {
@@ -57,7 +63,7 @@ pub fn start(args: Args, root: PathBuf, data: PathBuf) -> Result<Option<Arc<Owne
             }
         }
         #[cfg(windows)]
-        if !args.background && crate::win::tray::show_existing(&root) {
+        if !args.background && !args.autostart && crate::win::tray::show_existing(&root) {
             return Ok(None);
         }
         if Instant::now() >= deadline {
@@ -74,8 +80,11 @@ pub fn start(args: Args, root: PathBuf, data: PathBuf) -> Result<Option<Arc<Owne
         return Err("数据目录刚刚变更，请重新打开拾事".into());
     }
     let _ = fs::remove_file(data.join(STARTUP_ERROR));
-    let host = AppHost::new(root.clone(), data.clone());
+    let host = AppHost::new(root.clone(), data.clone(), args.root.is_some());
     let ctx = Ctx::open(data.clone(), host.clone()).map_err(|e| e.0)?;
+    if !args.background && args.root.is_none() && ctx.config.get().auto_start {
+        let _ = shishi_core::Host::set_auto_start(&*host, true);
+    }
     let rt = Runtime::start(ctx.clone(), !args.no_jobs).map_err(|e| e.0)?;
     let owners = Arc::new(Owners::default());
     owners.acquire(!args.background)?;

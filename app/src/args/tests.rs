@@ -10,8 +10,11 @@ fn modes_flags_and_errors() {
     assert_eq!(a.mode, Mode::Desktop);
     assert!(!a.background && a.root.is_none());
     let a = p(&["--background", "--root", "R", "--no-background-jobs", "--no-auto-update"]).unwrap();
-    assert!(a.background && a.no_jobs && a.no_auto_update);
+    assert!(a.background && a.no_jobs && a.no_auto_update && !a.autostart);
     assert_eq!(a.root, Some(PathBuf::from("R")));
+    let login = p(&["--autostart"]).unwrap();
+    assert!(login.autostart && !login.background);
+    assert_eq!(login.restart(true, false), Vec::<String>::new());
     assert_eq!(p(&["--plugin-worker"]).unwrap().mode, Mode::PluginWorker);
     assert_eq!(p(&["--analysis-submit-mcp", "S"]).unwrap().mode, Mode::AnalysisSubmit("S".into()));
     assert_eq!(p(&["--apply-update", "P"]).unwrap().mode, Mode::ApplyUpdate("P".into()));

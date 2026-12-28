@@ -38,9 +38,37 @@ fn sends_downloads_and_bounds_bodies() {
 }
 
 #[test]
-fn only_https_or_test_loopback_and_cancel_is_honored() {
+fn only_https_or_local_network_http_and_cancel_is_honored() {
+    for ok_url in [
+        "https://example.com/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://localhost:8080/v1",
+        "http://[::1]:8080/v1",
+        "http://192.168.1.10:8080/v1",
+        "http://10.0.0.5:8080/v1",
+        "http://172.16.0.1/v1",
+        "http://172.31.255.254/v1",
+        "http://100.64.0.1/v1",
+        "http://169.254.1.2/v1",
+        "http://[fd00::1]:8080/v1",
+        "http://gateway.local/v1",
+    ] {
+        assert!(allowed(&reqwest::Url::parse(ok_url).unwrap()), "{ok_url}");
+    }
+    for bad_url in [
+        "http://example.com/",
+        "http://172.32.0.1/v1",
+        "http://192.169.0.1/v1",
+        "http://8.8.8.8/v1",
+        "ftp://127.0.0.1/v1",
+    ] {
+        assert!(!allowed(&reqwest::Url::parse(bad_url).unwrap()), "{bad_url}");
+    }
     let err = send(&HttpRequest::get("http://example.com/", Duration::from_secs(1), 1), None).unwrap_err();
     assert_eq!(err, HttpError::InvalidUrl);
+    let redirect =
+        serve(vec!["HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nContent-Length: 0\r\n\r\n".into()]);
+    assert!(send(&HttpRequest::get(&redirect, Duration::from_secs(5), 10), None).is_err());
     let cancel = AtomicBool::new(true);
     let url = serve(vec![ok("x")]);
     let mut request = HttpRequest::get(&url, Duration::from_secs(1), 10);

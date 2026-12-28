@@ -37,7 +37,7 @@ pub fn valid_client(id: &str) -> bool {
 
 pub struct Waits {
     slots: Semaphore,
-    stopping: watch::Sender<bool>,
+    pub(crate) stopping: watch::Sender<bool>,
 }
 impl Default for Waits {
     fn default() -> Self {

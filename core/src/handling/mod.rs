@@ -78,6 +78,7 @@ pub struct Runtime {
     live: Mutex<HashMap<String, Run>>,
     resident: Mutex<Option<precheck::Resident>>,
     launch: tokio::sync::Mutex<()>,
+    wake: tokio::sync::Notify,
 }
 
 impl Runtime {
@@ -104,7 +105,10 @@ pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
             let mut run = load(ctx, p.str_of("run_id")).await?;
             let (task, _, policy) = ctx.db.handling_start(run.task_id.clone()).await?;
             let text = prompt(ctx, &policy, &run.instructions, &task);
-            if let Some(thread) = p["thread_id"].as_str().filter(|_| run.connection.driver == "codex") {
+            if let Some(thread) = p["thread_id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && matches!(run.connection.driver.as_str(), "codex" | "antigravity"))
+            {
                 run.thread_id = thread.into();
                 run.status = "completed".into();
                 run.updated = time::now();
@@ -124,9 +128,15 @@ pub async fn handle(ctx: &Arc<Ctx>, method: &str, p: Value) -> Result<Value> {
 pub fn spawn(ctx: &Arc<Ctx>) {
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        if let Err(e) = ctx.db.interrupt_handling_runs().await {
+        let result = async {
+            ctx.db.interrupt_handling_runs().await?;
+            precheck::resume(&ctx, None).await
+        }
+        .await;
+        if let Err(e) = result {
             ctx.db.record_activity("handling_recover_failed", json!({"error": e.0})).await;
         }
+        precheck::run_daily(&ctx).await;
     });
 }
 
@@ -173,7 +183,11 @@ async fn send_opencode_prompt(ctx: &Ctx, c: &Connection, id: &str, text: String)
 async fn open(ctx: &Ctx, mut run: Run) -> Result<Value> {
     if run.connection.driver != "dsh" && run.thread_id.is_empty() {
         if run.status != "waiting" {
-            let client = if run.connection.driver == "opencode" { "OpenCode" } else { "Codex" };
+            let client = match run.connection.driver.as_str() {
+                "opencode" => "OpenCode",
+                "antigravity" => "Antigravity",
+                _ => "Codex",
+            };
             crate::bail!("没有记录到 {client} 会话编号，请在 {client} 中查找这条对话，或重新开始处置");
         }
         let kickoff = run.first_message(command(ctx, "handling_kickoff", &run.task_id, &run.id));
@@ -181,6 +195,12 @@ async fn open(ctx: &Ctx, mut run: Run) -> Result<Value> {
         if run.connection.driver == "codex" {
             ctx.handling.backends().compose(cwd, &kickoff)?;
             return Ok(json!({"kickoff": kickoff}));
+        }
+        if run.connection.driver == "antigravity" {
+            let backends = ctx.handling.backends();
+            let connection = run.connection.clone();
+            exec::blocking(move || backends.open(&connection, "")).await?;
+            return Ok(json!({"paste": kickoff}));
         }
         run.thread_id =
             create_opencode_session(ctx, &run.connection, cwd, &run.session_title, &run.model, &run.effort).await?;
@@ -205,9 +225,13 @@ async fn open(ctx: &Ctx, mut run: Run) -> Result<Value> {
     let backends = ctx.handling.backends();
     let (connection, thread) = (run.connection.clone(), run.thread_id.clone());
     exec::blocking(move || backends.open(&connection, &thread)).await?;
-    // dsh://open cannot select a session; name where it is.
+    // dsh://open and antigravity://open cannot select a session; name where it is.
     Ok(match run.connection.driver.as_str() {
         "dsh" => json!({"hint": format!("已唤起 DSH，请在「{}」项目中打开会话 {}", run.project_name, run.thread_id)}),
+        "antigravity" => {
+            let title = if run.session_title.is_empty() { &run.thread_id } else { &run.session_title };
+            json!({"hint": format!("已唤起Antigravity，请在「{}」项目中打开会话「{}」", run.project_name, title)})
+        }
         _ => Value::Null,
     })
 }
@@ -219,14 +243,16 @@ fn connections<'a>(ctx: &'a Ctx, config: &'a Config) -> impl Iterator<Item = Con
     let builtin = Connection { id: DEFAULT_CODEX.into(), ..crate::ai::prompt::default_codex(config) };
     std::iter::once(builtin)
         .chain(
-            config.ai_connections.iter().filter(|c| ["codex", "dsh", "opencode"].contains(&c.driver.as_str())).cloned(),
+            config
+                .ai_connections
+                .iter()
+                .filter(|c| ["codex", "dsh", "opencode", "antigravity"].contains(&c.driver.as_str()))
+                .cloned(),
         )
-        .filter(move |c| {
-            if c.driver == "opencode" {
-                ctx.handling.backends().opencode_desktop()
-            } else {
-                !c.executable.trim().is_empty()
-            }
+        .filter(move |c| match c.driver.as_str() {
+            "opencode" => ctx.handling.backends().opencode_desktop(),
+            "antigravity" => ctx.handling.backends().antigravity_desktop(),
+            _ => !c.executable.trim().is_empty(),
         })
 }
 
@@ -242,10 +268,12 @@ pub(crate) async fn projects(ctx: &Arc<Ctx>, connection_id: &str) -> Result<Vec<
     exec::blocking(move || backends.projects(&driver)).await
 }
 
-/// OpenCode's local catalog is only read when the user selects that client.
+/// OpenCode and Antigravity pick folders on demand instead of scanning eagerly.
 pub(crate) async fn offered(ctx: &Arc<Ctx>) -> Value {
     let config = ctx.config.get();
-    let Some(connection) = connections(ctx, &config).next().filter(|c| c.driver != "opencode") else {
+    let Some(connection) =
+        connections(ctx, &config).next().filter(|c| !matches!(c.driver.as_str(), "opencode" | "antigravity"))
+    else {
         return json!([]);
     };
     let list = projects(ctx, &connection.id).await.unwrap_or_default();
@@ -266,7 +294,7 @@ async fn prepare(ctx: &Arc<Ctx>, task: &str) -> Result<Value> {
 
 fn selection(c: &mut Connection, p: &Value) -> Result<(String, String)> {
     let models = std::mem::take(&mut c.models);
-    if c.driver == "codex" {
+    if matches!(c.driver.as_str(), "codex" | "antigravity") {
         return Ok(Default::default());
     }
     let (model, effort) = (p.str_of("model"), p.str_of("effort"));
@@ -340,7 +368,7 @@ async fn start(ctx: &Arc<Ctx>, p: &Value) -> Result<Value> {
         ..Default::default()
     };
     if run.connection.driver != "dsh" {
-        if run.connection.driver == "codex" {
+        if matches!(run.connection.driver.as_str(), "codex" | "antigravity") {
             ctx.db.begin_handling_run(run.clone()).await?;
         }
         let id = run.id.clone();

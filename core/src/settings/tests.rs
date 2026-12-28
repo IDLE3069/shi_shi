@@ -109,3 +109,59 @@ async fn full_config_save_rejects_empty_and_partial_objects_without_resetting() 
     assert!(partial.contains("settings_patch"));
     assert_eq!(*ctx.config.get(), initial);
 }
+
+#[test]
+fn auto_start_command_quotes_paths_and_rejects_control_chars() {
+    assert_eq!(
+        auto_start_command(Path::new(r"C:\Program Files\ShiShi\shishi.exe")).unwrap(),
+        r#""C:\Program Files\ShiShi\shishi.exe" --autostart"#
+    );
+    assert_eq!(
+        auto_start_command(Path::new(r"\\?\C:\Program Files\ShiShi\shishi.exe")).unwrap(),
+        r#""C:\Program Files\ShiShi\shishi.exe" --autostart"#
+    );
+    assert!(auto_start_command(Path::new("")).is_err());
+    assert!(auto_start_command(Path::new("bad\"path")).is_err());
+}
+
+#[tokio::test]
+async fn auto_start_patch_syncs_host_only_on_change_and_keeps_config_on_host_error() {
+    use std::sync::Mutex;
+    struct FakeHost {
+        calls: Mutex<Vec<bool>>,
+        fail: Mutex<bool>,
+    }
+    impl crate::Host for FakeHost {
+        fn event(&self, _: crate::HostEvent) {}
+        fn set_auto_start(&self, enabled: bool) -> Result<()> {
+            self.calls.lock().unwrap().push(enabled);
+            if *self.fail.lock().unwrap() {
+                bail!("注册表写入被拒绝");
+            }
+            Ok(())
+        }
+    }
+    let host = Arc::new(FakeHost { calls: Mutex::default(), fail: Mutex::new(false) });
+    let root = crate::testing::temp_dir("settings-autostart");
+    let ctx = Ctx::open(root.clone(), host.clone()).unwrap();
+    assert!(!ctx.config.get().auto_start);
+
+    patch(&ctx, &json!({"auto_start": true})).await.unwrap();
+    assert!(ctx.config.get().auto_start);
+    assert_eq!(*host.calls.lock().unwrap(), [true]);
+
+    // Changing another setting does not touch the OS autostart entry again.
+    patch(&ctx, &json!({"daily_calls": 50})).await.unwrap();
+    assert_eq!(*host.calls.lock().unwrap(), [true]);
+
+    *host.fail.lock().unwrap() = true;
+    assert_eq!(patch(&ctx, &json!({"auto_start": false})).await.unwrap_err().0, "注册表写入被拒绝");
+    assert!(ctx.config.get().auto_start, "failed OS update must not flip saved config");
+    assert_eq!(*host.calls.lock().unwrap(), [true, false]);
+
+    *host.fail.lock().unwrap() = false;
+    patch(&ctx, &json!({"auto_start": false})).await.unwrap();
+    assert!(!ctx.config.get().auto_start);
+    assert_eq!(*host.calls.lock().unwrap(), [true, false, false]);
+    let _ = std::fs::remove_dir_all(&root);
+}

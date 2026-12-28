@@ -13,7 +13,8 @@ use crate::{bail, Config, Ctx, Error, Result};
 pub const METHODS: &[&str] = &["config", "settings_patch"];
 
 /// Fields the page may patch; everything else has its own method.
-const PATCHABLE: [&str; 20] = [
+const PATCHABLE: [&str; 21] = [
+    "auto_start",
     "auto_update",
     "ai_timeout_seconds",
     "retain_ai_traces",
@@ -89,6 +90,12 @@ async fn patch(ctx: &Arc<Ctx>, patch: &Value) -> Result<Value> {
 async fn save(ctx: &Arc<Ctx>, candidate: Value) -> Result<Value> {
     let next: Config = serde_json::from_value(candidate).map_err(|e| Error(e.to_string()))?;
     let next = check_candidate(ctx, next).await?;
+    let auto_start_changed = next.auto_start != ctx.config.get().auto_start;
+    if auto_start_changed {
+        let host = ctx.host.clone();
+        let enabled = next.auto_start;
+        crate::exec::blocking(move || host.set_auto_start(enabled)).await?;
+    }
     let mut old = None;
     let saved = ctx
         .config
@@ -143,6 +150,81 @@ pub async fn check_candidate(ctx: &Arc<Ctx>, c: Config) -> Result<Config> {
     let policies = ctx.db.ai_policy("classify".into()).await;
     let budget = policies.and_then(|p| crate::ai::prompt::message_budget(&c, "classify", &p));
     crate::exec::blocking(move || check(&c, budget).map(|_| c)).await
+}
+
+/// Command line written to the Windows user Run key for silent tray launch.
+pub fn auto_start_command(exe: &Path) -> Result<String> {
+    let text = exe.to_string_lossy();
+    let trimmed = text.trim().trim_start_matches(r"\\?\");
+    if trimmed.is_empty() || trimmed.contains(['"', '\0', '\r', '\n']) {
+        bail!("无法设置开机自启：程序路径无效");
+    }
+    Ok(format!("\"{trimmed}\" --autostart"))
+}
+
+/// Write or remove the current user's Windows login autostart entry.
+#[cfg(windows)]
+pub fn sync_auto_start(enabled: bool, exe: &Path) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "Shishi";
+    let wide = |s: &str| OsStr::new(s).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let subkey = wide(RUN_KEY);
+    let name = wide(VALUE_NAME);
+    let mut key: HKEY = null_mut();
+    if enabled {
+        let command = wide(&auto_start_command(exe)?);
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                null(),
+                0,
+                KEY_SET_VALUE,
+                null(),
+                &mut key,
+                null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!("无法开启开机自启（注册表错误 {status}）");
+        }
+        let write = unsafe {
+            RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, command.as_ptr().cast(), (command.len() * 2) as u32)
+        };
+        unsafe { RegCloseKey(key) };
+        if write != ERROR_SUCCESS {
+            bail!("无法写入开机自启项（注册表错误 {write}）");
+        }
+        return Ok(());
+    }
+    let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+    if open == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if open != ERROR_SUCCESS {
+        bail!("无法关闭开机自启（注册表错误 {open}）");
+    }
+    let delete = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+    unsafe { RegCloseKey(key) };
+    if delete != ERROR_SUCCESS && delete != ERROR_FILE_NOT_FOUND {
+        bail!("无法移除开机自启项（注册表错误 {delete}）");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn sync_auto_start(_enabled: bool, _exe: &Path) -> Result<()> {
+    bail!("当前平台不支持开机自启")
 }
 
 #[cfg(test)]

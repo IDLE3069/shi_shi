@@ -34,7 +34,7 @@ pub fn validate_connections(config: &Config) -> Result<()> {
         }
         if c.name.trim().is_empty()
             || c.name.chars().count() > 80
-            || (!matches!(c.driver.as_str(), "api" | "opencode") && c.executable.trim().is_empty())
+            || (!matches!(c.driver.as_str(), "api" | "opencode" | "antigravity") && c.executable.trim().is_empty())
         {
             bail!("请填写 AI 连接名称和程序路径（名称最多 80 字）");
         }
@@ -52,7 +52,7 @@ pub fn validate_connections(config: &Config) -> Result<()> {
         match c.driver.as_str() {
             "codex" => super::codex::validate(&choice.reasoning_effort),
             "api" => super::api::validate(&c, &choice.model),
-            "opencode" | "dsh" => super::dsh::validate(&c, &choice.model),
+            "opencode" | "dsh" | "antigravity" => super::dsh::validate(&c, &choice.model),
             _ => Err(unsupported(&c)),
         }
         .map_err(Error)?;
@@ -107,16 +107,32 @@ fn clear_routes(config: &mut Config, id: &str) {
     }
 }
 
+fn bundled_opencode_candidates(desktop: &Path) -> [PathBuf; 2] {
+    [desktop.with_file_name("opencode-cli.exe"), desktop.with_file_name("resources").join("opencode-cli.exe")]
+}
+
+fn bundled_opencode_cli(desktop: &Path) -> Option<PathBuf> {
+    bundled_opencode_candidates(desktop).into_iter().find(|p| p.is_file())
+}
+
+pub(crate) fn is_antigravity_desktop(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Antigravity.exe"))
+        || windows::antigravity_desktop().is_some_and(|d| launcher_identity(&d) == launcher_identity(path))
+}
+
 fn parse_connection(value: &Value) -> Result<AiConnection> {
     let mut c: AiConnection = serde_json::from_value(value.clone())?;
-    if c.driver == "opencode"
-        && Path::new(&c.executable).file_name().is_some_and(|name| name.eq_ignore_ascii_case("OpenCode.exe"))
-    {
+    if c.driver == "opencode" && !c.executable.trim().is_empty() {
         if let Some(desktop) =
             windows::opencode_desktop().filter(|d| launcher_identity(d) == launcher_identity(Path::new(&c.executable)))
         {
-            c.executable = desktop.with_file_name("resources").join("opencode-cli.exe").to_string_lossy().into_owned();
+            let cli = bundled_opencode_cli(&desktop).unwrap_or_else(|| desktop.with_file_name("opencode-cli.exe"));
+            c.executable = cli.to_string_lossy().into_owned();
         }
+    }
+    if c.driver == "antigravity" && !c.executable.trim().is_empty() && is_antigravity_desktop(Path::new(&c.executable))
+    {
+        c.executable = antigravity_cli("").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     }
     Ok(c)
 }
@@ -133,7 +149,9 @@ pub async fn connection_models(ctx: &Arc<Ctx>, p: &Value) -> Result<Value> {
     let root = ctx.root.clone();
     match c.driver.as_str() {
         "codex" => return blocking(|| super::codex::list_models().map_err(Error)).await,
-        "opencode" | "dsh" => return blocking(move || super::dsh::models(&c, &root).map_err(Error)).await,
+        "opencode" | "dsh" | "antigravity" => {
+            return blocking(move || super::dsh::models(&c, &root).map_err(Error)).await
+        }
         "api" => {}
         _ => bail!("{}", unsupported(&c)),
     }
@@ -158,7 +176,7 @@ enum Plan {
 
 fn plan(snapshot: &Config, p: &Value) -> Result<Plan> {
     let mut c = parse_connection(&p["connection"])?;
-    if c.driver != "opencode" || !c.models.is_empty() {
+    if !matches!(c.driver.as_str(), "opencode" | "antigravity") || !c.models.is_empty() {
         validate_catalog(&c.models)?;
     }
     if c.name.trim().is_empty() || c.name.chars().count() > 80 || c.id.len() > 100 {
@@ -167,7 +185,10 @@ fn plan(snapshot: &Config, p: &Value) -> Result<Plan> {
     backend(&c).map_err(Error)?;
     if c.driver == "api" {
         shishi_api::Endpoint::parse(&c.base_url).map_err(Error)?;
-    } else if c.executable.trim().is_empty() && !(c.driver == "opencode" && windows::opencode_desktop().is_some()) {
+    } else if c.executable.trim().is_empty()
+        && !(c.driver == "opencode" && windows::opencode_desktop().is_some())
+        && !(c.driver == "antigravity" && windows::antigravity_desktop().is_some())
+    {
         bail!("请选择程序路径");
     }
     if c.id.is_empty() && c.driver != "codex" {
@@ -182,7 +203,7 @@ fn plan(snapshot: &Config, p: &Value) -> Result<Plan> {
             bail!("连接已被修改，请重新打开编辑");
         }
     }
-    if previous.is_none() && matches!(c.driver.as_str(), "dsh" | "opencode") {
+    if previous.is_none() && matches!(c.driver.as_str(), "dsh" | "opencode" | "antigravity") {
         let identity = launcher_identity(Path::new(&c.executable));
         if let Some(existing) = next
             .ai_connections
@@ -340,16 +361,53 @@ pub fn detect_dsh(saved: &str) -> Value {
     json!({"candidates":result})
 }
 
+fn resolve_opencode_cli(saved: &str, desktop: Option<&Path>, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let bundled = desktop.into_iter().flat_map(bundled_opencode_candidates);
+    let names: &[&str] =
+        if cfg!(windows) { &["opencode-cli.exe", "opencode.exe", "opencode.cmd"] } else { &["opencode"] };
+    let from_path =
+        path_env.into_iter().flat_map(std::env::split_paths).flat_map(|p| names.iter().map(move |name| p.join(name)));
+    std::iter::once(PathBuf::from(saved))
+        .chain(bundled)
+        .chain(from_path)
+        .find(|p| p.is_file() && !desktop.is_some_and(|d| launcher_identity(d) == launcher_identity(p)))
+}
+
 pub fn detect_opencode(saved: &str) -> Value {
     let desktop = windows::opencode_desktop();
-    let bundled = desktop.as_ref().and_then(|p| p.parent()).map(|p| p.join("resources/opencode-cli.exe"));
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let names: &[&str] = if cfg!(windows) { &["opencode.exe", "opencode.cmd"] } else { &["opencode"] };
-    let cli = std::iter::once(PathBuf::from(saved))
-        .chain(bundled)
-        .chain(std::env::split_paths(&path).flat_map(|p| names.iter().map(move |name| p.join(name))))
-        .find(|p| p.is_file() && !desktop.as_ref().is_some_and(|d| launcher_identity(d) == launcher_identity(p)));
+    let path = std::env::var_os("PATH");
+    let cli = resolve_opencode_cli(saved, desktop.as_deref(), path.as_deref());
     json!({"candidates":cli.map(|p| json!({"path":p,"label":"OpenCode"})).into_iter().collect::<Vec<_>>()})
+}
+
+fn resolve_antigravity_cli(
+    saved: &str,
+    desktop: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) { &["agy.exe", "agy.cmd"] } else { &["agy"] };
+    let local_bin =
+        home.into_iter().flat_map(|h| names.iter().map(move |name| PathBuf::from(h).join(".local/bin").join(name)));
+    let from_path =
+        path_env.into_iter().flat_map(std::env::split_paths).flat_map(|p| names.iter().map(move |name| p.join(name)));
+    std::iter::once(PathBuf::from(saved)).chain(local_bin).chain(from_path).find(|p| {
+        p.is_file()
+            && !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Antigravity.exe"))
+            && !desktop.is_some_and(|d| launcher_identity(d) == launcher_identity(p))
+    })
+}
+
+pub(crate) fn antigravity_cli(saved: &str) -> Option<PathBuf> {
+    let desktop = windows::antigravity_desktop();
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let path = std::env::var_os("PATH");
+    resolve_antigravity_cli(saved, desktop.as_deref(), home.as_deref(), path.as_deref())
+}
+
+pub fn detect_antigravity(saved: &str) -> Value {
+    let cli = antigravity_cli(saved);
+    json!({"candidates":cli.map(|p| json!({"path":p,"label":"Antigravity CLI"})).into_iter().collect::<Vec<_>>()})
 }
 
 #[cfg(not(windows))]
@@ -357,6 +415,10 @@ pub(crate) mod windows {
     use std::path::{Path, PathBuf};
 
     pub fn opencode_desktop() -> Option<PathBuf> {
+        None
+    }
+
+    pub fn antigravity_desktop() -> Option<PathBuf> {
         None
     }
 
@@ -407,14 +469,22 @@ pub(crate) mod windows {
         (get(units.as_mut_ptr(), &mut size) == ERROR_SUCCESS).then(|| text(&units))
     }
 
-    pub fn opencode_desktop() -> Option<PathBuf> {
-        let key = wide(r"opencode\shell\open\command");
+    fn protocol_executable(scheme: &str) -> Option<PathBuf> {
+        let key = wide(format!(r"{scheme}\shell\open\command"));
         let line = value(windows_sys::Win32::System::Registry::HKEY_CLASSES_ROOT, key.as_ptr(), "")?;
         let path = match line.trim_start().strip_prefix('"') {
             Some(quoted) => quoted.split_once('"')?.0,
             None => line.split_whitespace().next()?,
         };
         Path::new(path).is_file().then(|| PathBuf::from(path))
+    }
+
+    pub fn opencode_desktop() -> Option<PathBuf> {
+        protocol_executable("opencode")
+    }
+
+    pub fn antigravity_desktop() -> Option<PathBuf> {
+        protocol_executable("antigravity")
     }
 
     /// `InstallLocation` of every uninstall entry named like `*DeepSeek*Harness*`.
@@ -511,9 +581,25 @@ pub async fn status(ctx: &Arc<Ctx>, p: &Value) -> Result<Value> {
                 json!({"ready":ready,"desktop":windows::opencode_desktop().is_some(),"status":if ready { "已找到OpenCode CLI" } else { "请选择OpenCode CLI以使用后台分析" }}),
             )
         }
+        "antigravity" => {
+            let ready = Path::new(&connection.executable).is_file()
+                && !is_antigravity_desktop(Path::new(&connection.executable));
+            Ok(
+                json!({"ready":ready,"desktop":windows::antigravity_desktop().is_some(),"status":if ready { "已找到Antigravity CLI" } else { "请选择Antigravity CLI（agy.exe）以使用后台分析" }}),
+            )
+        }
         "dsh" => blocking(move || super::dsh::status(&connection, &root).map_err(Error)).await,
         _ => bail!("{}", unsupported(&connection)),
     }
+}
+
+pub(crate) fn open_antigravity() -> std::result::Result<(), String> {
+    if crate::process::shell_open("antigravity://open")
+        || windows::antigravity_desktop().is_some_and(|p| crate::process::shell_open(&p.to_string_lossy()))
+    {
+        return Ok(());
+    }
+    Err("无法打开Antigravity，请确认已安装桌面端".into())
 }
 
 pub(crate) fn open_opencode_session(thread: &str) -> std::result::Result<(), String> {
@@ -537,6 +623,7 @@ pub fn open_session(p: &Value) -> Result<Value> {
     match driver {
         "opencode" => open_opencode_session(thread),
         "codex" => super::codex::open_session(thread),
+        "antigravity" => bail!("Antigravity后台分析使用临时隔离目录，结束后不保留客户端会话"),
         _ if uuid::Uuid::parse_str(thread).is_err() => bail!("无效会话编号"),
         _ => bail!("此接入不支持自动打开会话，请在对应客户端按会话编号查看"),
     }

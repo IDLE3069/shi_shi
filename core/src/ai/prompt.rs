@@ -90,6 +90,7 @@ pub fn source_info(route: &Route) -> Value {
         _ if !c.name.trim().is_empty() => &c.name,
         "dsh" => "DeepSeek Harness",
         "opencode" => "OpenCode",
+        "antigravity" => "Antigravity",
         "api" => "API",
         _ => "Codex",
     };

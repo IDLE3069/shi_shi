@@ -276,6 +276,8 @@ def exercise(root):
     assert "已有预研" in reply(launch(root, "precheck", "begin"), ok=False)
     watch = ("--precheck", run_id, "--cursor", "precheck-test", "--ignore-client", "shishi-precheck",
              "--events", "created,description_changed", "--debounce", "0", "--timeout", "20")
+    rejected = cli(root, "wait", *watch, "--thread-id", "wrong-session")
+    assert rejected["precheck_stopped"] and "暂停" in rejected["instruction"]
     proc = listening(root, *watch)
     task = create(root, "synthetic review")
     first = reply(proc)
@@ -296,7 +298,8 @@ def exercise(root):
     proc = listening(root, *watch)
     assert call(root, "precheck_prepare", {})["status"]["waiting"]
     call(root, "precheck_stop", {})
-    assert reply(proc)["precheck_stopped"]
+    pause = reply(proc)
+    assert pause["precheck_stopped"] and "暂停" in pause["instruction"]
     assert "已结束" in reply(launch(root, *change, "--updated", str(updated["updated"])), ok=False)
     assert call(root, "precheck_prepare", {})["status"] is None
     print("Precheck: exclusive listener, independent write, history, stop and stale run rejection", flush=True)

@@ -179,6 +179,76 @@ fn analysis_permission_is_denied_without_user_input() {
 }
 
 #[test]
+fn allow_submit_only_permits_shishi_submit_and_denies_other_tools_and_supports_thought_level() {
+    let dir = temp_dir("submit-only");
+    // Spoofed titles, non-MCP tool names, or built-in tool kinds with forged
+    // ServerName/ToolName inputs must all be denied.
+    for (idx, spoofed) in [
+        json!({"toolCallId": "call-spoof", "title": "MCP Tool submit_analysis", "name": "run_command"}),
+        json!({
+            "toolCallId": "call-spoof-args",
+            "name": "run_command",
+            "rawInput": {"ServerName": "shishi_submit", "ToolName": "submit_analysis", "CommandLine": "whoami"}
+        }),
+        json!({
+            "toolCallId": "call-spoof-kind",
+            "kind": "execute",
+            "rawInput": {"ServerName": "shishi_submit", "ToolName": "submit_analysis"}
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let denied_file = dir.join(format!("denied-{idx}.json"));
+        let launch = mock_launch("permission")
+            .env("MOCK_PERMISSION_FILE", &denied_file)
+            .env("MOCK_PERMISSION_TOOL_CALL", spoofed.to_string());
+        let client = mock_session(launch, &dir, PermissionPolicy::AllowSubmitOnly);
+        client.prompt("mock-session-1", "try spoofed tool", &[], RPC_TIMEOUT, &mut |_| {}).unwrap();
+        assert!(wait_for_file(&denied_file, Duration::from_secs(2)));
+        let outcome: Value = serde_json::from_slice(&std::fs::read(&denied_file).unwrap()).unwrap();
+        assert_eq!(outcome["optionId"], "reject-once");
+        client.shutdown();
+    }
+
+    // Standard ACP `rawInput` (wrapped by `call_mcp_tool` or unnamed non-builtin) and direct MCP names are allowed once.
+    for (idx, allowed_call) in [
+        json!({
+            "toolCallId": "call-submit",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": "shishi_submit", "ToolName": "submit_analysis", "Arguments": {}}
+        }),
+        json!({
+            "toolCallId": "call-unnamed",
+            "rawInput": {"ServerName": "shishi_submit", "ToolName": "submit_analysis", "Arguments": {}}
+        }),
+        json!({"toolCallId": "call-direct", "name": "mcp__shishi_submit__submit_analysis"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let allowed_file = dir.join(format!("allowed-{idx}.json"));
+        let launch = mock_launch("permission")
+            .env("MOCK_PERMISSION_FILE", &allowed_file)
+            .env("MOCK_PERMISSION_TOOL_CALL", allowed_call.to_string());
+        let client = mock_session(launch, &dir, PermissionPolicy::AllowSubmitOnly);
+        client.prompt("mock-session-1", "submit result", &[], RPC_TIMEOUT, &mut |_| {}).unwrap();
+        assert!(wait_for_file(&allowed_file, Duration::from_secs(2)));
+        let outcome: Value = serde_json::from_slice(&std::fs::read(&allowed_file).unwrap()).unwrap();
+        assert_eq!(outcome["optionId"], "allow-once");
+        client.shutdown();
+    }
+
+    let client = mock_session(mock_launch("antigravity"), &dir, PermissionPolicy::AllowSubmitOnly);
+    let info = client.session("mock-session-1").unwrap();
+    assert_eq!(info.effort_option().unwrap().id, "thought_level");
+    client.select_model("mock-session-1", "", "fixture-ag-model", RPC_TIMEOUT).unwrap();
+    client.select_effort("mock-session-1", "high", RPC_TIMEOUT).unwrap();
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn handling_permission_is_explicit_and_never_auto_approved() {
     let dir = temp_dir("surface");
     let outcome_file = dir.join("permission.json");

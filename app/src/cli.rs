@@ -44,7 +44,7 @@ pub fn skill(root: &Path) -> Value {
     json!({"text":format!("{}\n\n## 当前实例的 CLI\n\n以下路径和根目录对应当前打开的拾事。后续命令沿用此入口和 `--root`，将 `--help` 替换为业务命令。\n\n```powershell\n& '{}' --root '{}' --help\n```\n", include_str!("../../docs/skills/shishi-cli/SKILL.md"), path, root)})
 }
 
-const HELP: &str = "拾事 CLI\n\nshishi.exe backend start|status|stop [--force]\nshishi.exe ui open|close [--force]\nshishi.exe methods\nshishi.exe wait [--precheck <预研编号>] [--cursor 名称] [--after 序号] [--include-existing] [--events 列表] [--focus 列表] [--ignore-client ID] [--ignore-actor 角色] [--only-actor 角色] [--ignore-schedule ID] [--work-hours-only] [--stop-outside-work-hours] [--debounce 秒] [--max-debounce 秒] [--timeout 秒] [--limit 数量] [--no-task-snapshot]\nshishi.exe tasks list [--params JSON]\nshishi.exe tasks get <事项ID>\nshishi.exe tasks section <事项ID> --key <名称> --updated <版本> (--text <文本> | --input <文本文件或->)\nshishi.exe handling brief <处置ID>\nshishi.exe precheck begin|brief <启动编号>|daily <计划编号>\nshishi.exe precheck write <预研编号> <事项ID> --updated <版本> (--text <文本> | --input <文本文件或->)\nshishi.exe memory read\nshishi.exe memory save --input <JSON文件>\nshishi.exe call <页面业务方法> [--params JSON | --input <JSON文件或->]\nshishi.exe job <操作编号>\n\n全局：--root <安装/隔离目录>，--client-id <调用方ID>（默认读取SHISHI_CLIENT_ID），--version，--help\n普通命令自动启动并保持后台；backend stop 释放 CLI 常驻标识。\nhandling brief 和 precheck begin/brief/daily 输出 UTF-8 原文，其余命令输出 JSON；--input - 从标准输入读取内容，避免命令行转义。\n长操作可用 call ai_job_start 提交，再用 job 查询，不重复提交。\n退出默认保留另一端，只有 --force 或明确回答 y 才同时关闭。\n不带命令启动图形界面。";
+const HELP: &str = "拾事 CLI\n\nshishi.exe backend start|status|stop [--force]\nshishi.exe ui open|close [--force]\nshishi.exe methods\nshishi.exe wait [--precheck <预研编号> [--thread-id <会话编号>]] [--cursor 名称] [--after 序号] [--include-existing] [--events 列表] [--focus 列表] [--ignore-client ID] [--ignore-actor 角色] [--only-actor 角色] [--ignore-schedule ID] [--work-hours-only] [--stop-outside-work-hours] [--debounce 秒] [--max-debounce 秒] [--timeout 秒] [--limit 数量] [--no-task-snapshot]\nshishi.exe tasks list [--params JSON]\nshishi.exe tasks get <事项ID>\nshishi.exe tasks section <事项ID> --key <名称> --updated <版本> (--text <文本> | --input <文本文件或->)\nshishi.exe handling brief <处置ID>\nshishi.exe precheck begin|brief <启动编号>|daily <计划编号>\nshishi.exe precheck write <预研编号> <事项ID> --updated <版本> (--text <文本> | --input <文本文件或->)\nshishi.exe memory read\nshishi.exe memory save --input <JSON文件>\nshishi.exe call <页面业务方法> [--params JSON | --input <JSON文件或->]\nshishi.exe job <操作编号>\n\n全局：--root <安装/隔离目录>，--client-id <调用方ID>（默认读取SHISHI_CLIENT_ID），--version，--help\n普通命令自动启动并保持后台；backend stop 释放 CLI 常驻标识。\nhandling brief 和 precheck begin/brief/daily 输出 UTF-8 原文，其余命令输出 JSON；--input - 从标准输入读取内容，避免命令行转义。\n长操作可用 call ai_job_start 提交，再用 job 查询，不重复提交。\n退出默认保留另一端，只有 --force 或明确回答 y 才同时关闭。\n不带命令启动图形界面。";
 
 /// Options of the desktop and helper modes that take a value.
 const DESKTOP_VALUES: [&str; 5] = ["--root", "--ui-dir", "--analysis-submit-mcp", "--apply-update", "--data-transfer"];
@@ -195,6 +195,14 @@ fn payload(o: &Options) -> Result<Value, String> {
     }
     Ok(p)
 }
+fn looks_mojibake(text: &str) -> bool {
+    if !text.contains("????") {
+        return false;
+    }
+    let total = text.chars().count();
+    let marks = text.chars().filter(|&c| c == '?').count();
+    total > 0 && marks * 4 >= total
+}
 fn text_payload(o: &Options, id: &str, run: Option<&str>) -> Result<Value, String> {
     if o.params.is_some() {
         return Err("请使用 --updated 与 --text 或 --input".into());
@@ -206,6 +214,9 @@ fn text_payload(o: &Options, id: &str, run: Option<&str>) -> Result<Value, Strin
         (None, Some(path)) => read_input(path)?,
         (None, None) => return Err("需要 --text 或 --input".into()),
     };
+    if looks_mojibake(&text) {
+        return Err("输入包含大量连续问号，疑似PowerShell编码丢失中文；请先设置 $OutputEncoding = [System.Text.UTF8Encoding]::new($false) 后再通过 --input - 重新传入".into());
+    }
     if let Some(run) = run {
         return Ok(json!({"run_id":run, "task_id":id, "updated":updated, "ai_precheck":text}));
     }
@@ -398,7 +409,10 @@ fn run(o: Options) -> Result<Value, String> {
         ["precheck", "write", _, _] => "precheck_write",
         ["handling" | "precheck", "brief", id] | ["precheck", "daily", id] => {
             p["run_id"] = json!(id);
-            p["thread_id"] = json!(std::env::var("CODEX_THREAD_ID").ok());
+            let thread = ["CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID"]
+                .into_iter()
+                .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
+            p["thread_id"] = json!(thread);
             match (w[0], w[1]) {
                 ("handling", _) => "handling_brief",
                 (_, "daily") => "precheck_daily",

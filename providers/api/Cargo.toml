@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["rt", "time", "macros"] }
 windows-sys = { version = "0.59.0", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
 
 [features]
-# Test builds only: accept plain http to loopback (see http_client).
+# Test builds only: lazily create a fallback runtime when use_runtime was not called.
 loopback-http = ["tokio/rt-multi-thread"]
 
 [dev-dependencies]

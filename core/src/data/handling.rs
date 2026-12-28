@@ -33,6 +33,10 @@ pub(crate) fn save(conn: &Connection, run: &Run) -> Result<()> {
 /// Snapshot key `handling`: the latest run of each task the page shows.
 /// Live first turns are laid over by [`crate::handling::part`].
 pub(crate) fn part(conn: &Connection, scope: &Scope, out: &mut Map<String, Value>) -> Result<()> {
+    if scope.page == "tasks" {
+        let daily: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE key='precheck' AND value ->> '$.daily')", [], |r| r.get(0))?;
+        out.insert("precheck_daily".into(), daily.into());
+    }
     if scope.page == "tasks" || !scope.task.is_empty() || !scope.selected.is_empty() {
         let latest = "id IN (SELECT id FROM handling_runs h WHERE created =
             (SELECT max(created) FROM handling_runs WHERE task_id = h.task_id))";
@@ -64,6 +68,26 @@ fn remember(conn: &Connection, key: &str, pick: Value) -> Result<()> {
 impl Db {
     pub(crate) async fn precheck(&self) -> Result<Value> {
         self.read(|c| Ok(kv::get(c, "precheck")?.unwrap_or(Value::Null))).await
+    }
+
+    pub(crate) async fn precheck_heartbeat(&self) -> Result<Option<Value>> {
+        self.read(|c| kv::get(c, "precheck_heartbeat")).await
+    }
+
+    /// A listener heartbeat must not wake business jobs.
+    pub(crate) async fn save_precheck_heartbeat(&self, beat: Value) -> Result<()> {
+        Self::finish(
+            self.transaction(move |tx| {
+                if beat.is_null() {
+                    tx.execute("DELETE FROM kv WHERE key = 'precheck_heartbeat'", [])?;
+                    Ok(())
+                } else {
+                    kv::set(tx, "precheck_heartbeat", &beat)
+                }
+            })
+            .await,
+        )?;
+        Ok(())
     }
 
     pub(crate) async fn save_precheck(&self, plan: Value) -> Result<()> {

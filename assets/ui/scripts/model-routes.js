@@ -55,6 +55,7 @@ const driverLabels = {
   codex: 'Codex CLI',
   dsh: 'DeepSeek Harness',
   opencode: 'OpenCode',
+  antigravity: 'Antigravity',
   api: 'OpenAI兼容API',
 };
 function help(text) {
@@ -84,7 +85,9 @@ function extraConnectionFields() {
   return `<div id="ai-connections">${draftConnections().map(connectionCard).join('')}</div><button class="add-connection" data-ai-add>＋ 添加连接</button><div id="new-connection-editor"></div>`;
 }
 function connectionOptions(kind, selected) {
-  const connections = draftConnections().filter((c) => c.driver !== 'opencode' || c.models.length);
+  const connections = draftConnections().filter(
+    (c) => !['opencode', 'antigravity'].includes(c.driver) || c.models.length,
+  );
   if (kind === 'report') connections.unshift({ id: '__review__', name: '沿用归档分析' });
   return (
     `<option value="__unselected__" ${selected === '__unselected__' || !connections.some((c) => c.id === selected) ? 'selected' : ''}>未配置</option>` +

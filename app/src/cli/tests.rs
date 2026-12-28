@@ -70,10 +70,23 @@ fn commands_select_the_console_and_options_the_desktop() {
 #[test]
 fn wait_parses_schedule_exclusion_and_stop_outside_work_hours() {
     let o = parse(
-        ["wait", "--ignore-schedule", "sched-a", "--ignore-schedule", "sched-b", "--stop-outside-work-hours"]
-            .map(str::to_owned),
+        [
+            "wait",
+            "--precheck",
+            "run",
+            "--thread-id",
+            "ses_demo",
+            "--ignore-schedule",
+            "sched-a",
+            "--ignore-schedule",
+            "sched-b",
+            "--stop-outside-work-hours",
+        ]
+        .map(str::to_owned),
     )
     .unwrap();
+    assert_eq!(o.wait["precheck"], "run");
+    assert_eq!(o.wait["thread_id"], "ses_demo");
     assert_eq!(o.wait["ignore_schedule"], json!(["sched-a", "sched-b"]));
     assert_eq!(o.wait["stop_outside_work_hours"], json!(true));
 }
@@ -105,4 +118,29 @@ fn tasks_section_builds_edit_payload_and_validates_inputs() {
     .unwrap();
     assert!(text_payload(&both, "t1", None).is_err());
     assert!(parse(["tasks", "section", "t1", "--updated", "not-a-number"].map(str::to_owned)).is_err());
+}
+
+#[test]
+fn text_payload_rejects_question_mark_mojibake() {
+    let broken = parse(
+        ["precheck", "write", "r", "t1", "--updated", "42", "--text", "???????123456?????????flag=false??"]
+            .map(str::to_owned),
+    )
+    .unwrap();
+    assert!(text_payload(&broken, "t1", Some("r")).unwrap_err().contains("PowerShell编码"));
+    let normal = parse(
+        [
+            "precheck",
+            "write",
+            "r",
+            "t1",
+            "--updated",
+            "42",
+            "--text",
+            "结论：已核对日志，偶发占位????不影响正常中文判断。",
+        ]
+        .map(str::to_owned),
+    )
+    .unwrap();
+    assert!(text_payload(&normal, "t1", Some("r")).is_ok());
 }

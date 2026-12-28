@@ -75,6 +75,16 @@ test('an unsent draft remembers only the available client in memory', async () =
   assert.equal(reopened.projects.at(-1), 'codex');
 });
 
+test('saved Codex and DSH projects still open the instructions before launch', async () => {
+  for (const driver of ['codex', 'dsh']) {
+    const c = handlingFixture();
+    c.picks = [{ connection_id: driver, cwd: 'C:/synthetic', model: '', effort: '' }];
+    await vm.runInContext('handlingActions.start("task")', c);
+    assert.deepEqual(c.projects, [driver]);
+    assert.match(c.modal, /补充说明/);
+  }
+});
+
 test('switching clients refreshes projects and preserves the instruction draft', async () => {
   const c = handlingFixture();
   await vm.runInContext('beginHandling("task")', c);
@@ -182,6 +192,42 @@ test('an empty OpenCode catalog still allows browsing and other clients keep the
   assert.equal(c.$('#dialog [data-handle="submit"]').disabled, false);
 });
 
+test('Antigravity hides model controls, remembers its picked folder, and copies paste kickoff', async () => {
+  const c = handlingFixture(),
+    original = c.rpc,
+    copied = [],
+    notices = [];
+  c.connections.push({ id: 'ag', name: 'Antigravity', driver: 'antigravity', models: [] });
+  c.copyText = async (text) => {
+    copied.push(text);
+    return true;
+  };
+  c.toast = (text) => notices.push(text);
+  c.closeModal = () => {};
+  c.refreshState = async () => {};
+  c.rpc = async (method, p) => {
+    if (method === 'handling_prepare')
+      return {
+        connections: c.connections,
+        prompt: '合成提示词',
+        suggested: '',
+        folder: null,
+        picks: [{ connection_id: 'ag', cwd: 'D:/saved-ag', model: '', effort: '' }],
+      };
+    if (method === 'handling_projects' && p.connection_id === 'ag') return [];
+    if (method === 'handling_start') return { run_id: 'r-ag', paste: '首句内容' };
+    return original(method, p);
+  };
+  await c.beginHandling('task');
+  await c.choose('ag');
+  assert.equal(c.$('#handling-models').hidden, true);
+  assert.equal(c.$('#handling-project').title, 'D:/saved-ag');
+  assert.match(vm.runInContext('handlingMenuItems("project", "")', c), /浏览本机目录/);
+  await vm.runInContext('handlingActions.submit("task")', c);
+  assert.deepEqual(copied, ['首句内容']);
+  assert.deepEqual(notices, ['已复制首句并打开Antigravity，请新建对话粘贴并发送']);
+});
+
 test('API protocol defaults to Chat Completions and a saved Responses connection reopens selected', () => {
   const host = {};
   const fields = new Map('name driver path base protocol key-env stream key key-clear model-id'.split(' ')
@@ -237,17 +283,24 @@ test('refreshing models keeps the current selection and leaves newly discovered 
 
 test('settings embeds system prompts before storage and omits the handling model route', async () => {
   const c = vm.createContext({
-    document: { addEventListener() {} }, page: 'settings', esc: String,
-    state: { config: { codex: '', ai_connections: [], model_profiles: { review: { reasoning_effort: 'max' } }, leaders: [] } },
-    closeConnectionEditor() {}, tagPriorityFields: () => '', retentionSummary: () => '', aboutSection: () => '',
+    document: { addEventListener() {} }, page: 'settings', esc: String, date: String,
+    state: {
+      version: '1.0.0',
+      updates: { status: 'idle' },
+      config: { auto_start: true, auto_update: true, codex: '', ai_connections: [], model_profiles: { review: { reasoning_effort: 'max' } }, leaders: [] },
+    },
+    $: () => null,
+    closeConnectionEditor() {}, tagPriorityFields: () => '', retentionSummary: () => '',
     readSettingsValues: () => ({}), syncUpdateControls() {},
     renderSources() {}, renderPromptHistory() {}, renderMemory() {},
     setHtml(selector, html) { assert.equal(selector, '#view'); c.html = html; },
   });
-  load(c, 'settings', 'model-routes');
+  load(c, 'updates', 'settings', 'model-routes');
   vm.runInContext('loadModels = () => {}; syncAutomationControls = () => {}', c);
   await vm.runInContext('renderSettings()', c);
   const settings = c.html;
+  assert.match(settings, /id="cfg-auto-start"[^>]*checked/);
+  assert.equal(vm.runInContext('settingKeys["cfg-auto-start"]', c), 'auto_start');
   assert.ok(settings.indexOf('data-settings-target="system-prompts"') < settings.indexOf('data-settings-target="storage"'));
   assert.ok(settings.indexOf('id="settings-system-prompts"') < settings.indexOf('id="settings-storage"'));
   assert.match(settings, /data-settings-target="system-prompts"[\s\S]*data-settings-target="memory"[\s\S]*data-settings-target="storage"/);

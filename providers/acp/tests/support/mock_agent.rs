@@ -128,7 +128,12 @@ fn handle_request(
             }
             let session_id = format!("mock-session-{}", SESSION_SEQ.fetch_add(1, Ordering::SeqCst));
             let session = Session {
-                model: if scenario == "opencode" { "fixture/group/unit" } else { r#"["mock","mock-model"]"# }.into(),
+                model: match scenario {
+                    "opencode" => "fixture/group/unit",
+                    "antigravity" => "fixture-ag-model",
+                    _ => r#"["mock","mock-model"]"#,
+                }
+                .into(),
                 effort: "low".into(),
                 mcp_servers: params.get("mcpServers").cloned().unwrap_or(json!([])),
             };
@@ -172,12 +177,20 @@ fn handle_request(
                 return;
             };
             if config_id == "model" {
-                if ![r#"["mock","mock-model"]"#, r#"["mock","other-model"]"#, "fixture/group/unit"].contains(&value) {
+                if ![r#"["mock","mock-model"]"#, r#"["mock","other-model"]"#, "fixture/group/unit", "fixture-ag-model"]
+                    .contains(&value)
+                {
                     send_error(out, &id, -32602, "unknown model option");
                     return;
                 }
                 session.model = value.to_string();
-            } else if config_id == if scenario == "opencode" { "effort" } else { "reasoning_effort" } {
+            } else if config_id
+                == match scenario {
+                    "opencode" => "effort",
+                    "antigravity" => "thought_level",
+                    _ => "reasoning_effort",
+                }
+            {
                 if !["", "low", "high"].contains(&value) {
                     send_error(out, &id, -32602, "unknown reasoning effort");
                     return;
@@ -240,6 +253,10 @@ fn run_prompt(
     }
     if scenario == "permission" {
         let permission_id = RequestId::String(format!("perm-{}", std::process::id()));
+        let tool_call: Value = std::env::var("MOCK_PERMISSION_TOOL_CALL")
+            .ok()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_else(|| json!({"toolCallId": "call-1", "title": "mock tool"}));
         send_value(
             out,
             &json!({
@@ -248,7 +265,7 @@ fn run_prompt(
                 "method": "session/request_permission",
                 "params": {
                     "sessionId": session_id,
-                    "toolCall": {"toolCallId": "call-1", "title": "mock tool"},
+                    "toolCall": tool_call,
                     "options": [
                         {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
                         {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
@@ -394,6 +411,10 @@ fn config_options(session: &Session) -> Value {
         options[0]["options"] = json!([{"value":session.model,"name":"Unit"}]);
         options[1]["id"] = json!("effort");
         options.as_array_mut().unwrap().push(json!({"id":"mode","currentValue":"shishi-analysis","options":[]}));
+    }
+    if session.model == "fixture-ag-model" {
+        options[0]["options"] = json!([{"value":session.model,"name":"Fixture AG Model"}]);
+        options[1]["id"] = json!("thought_level");
     }
     if session.model == r#"["mock","other-model"]"# {
         options[1]["options"].as_array_mut().unwrap().retain(|choice| choice["value"] != "low");

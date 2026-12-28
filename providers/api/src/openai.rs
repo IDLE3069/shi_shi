@@ -24,8 +24,8 @@ const MAX_TOOL_CALLS_PER_RESPONSE: usize = 16;
 pub const MAX_TOOL_RESULT_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// An OpenAI-compatible base URL: HTTPS without query, fragment or
-/// credentials; plain loopback HTTP only in test builds.
+/// An OpenAI-compatible base URL: HTTPS, or plain HTTP to loopback/private
+/// LAN hosts, without query, fragment or credentials.
 #[derive(Clone, Debug)]
 pub struct Endpoint(String);
 

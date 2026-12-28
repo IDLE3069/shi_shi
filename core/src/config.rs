@@ -17,6 +17,7 @@ pub(crate) use crate::data::ConfigStore;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
+    pub auto_start: bool,
     pub auto_update: bool,
     pub ai_connections: Vec<Connection>,
     /// `None` leaves every purpose unconfigured.
@@ -53,6 +54,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            auto_start: false,
             auto_update: true,
             ai_connections: Vec::new(),
             model_profiles: Some(ModelProfiles::default()),
@@ -173,8 +175,12 @@ impl Config {
 
     /// A configured profile's empty effort selects the model's own default.
     pub fn model_choice(&self, purpose: &str) -> ModelChoice {
-        let connection =
-            self.ai_connections.iter().find(|c| c.driver != "opencode").map(|c| c.id.clone()).unwrap_or_default();
+        let connection = self
+            .ai_connections
+            .iter()
+            .find(|c| !matches!(c.driver.as_str(), "opencode" | "antigravity"))
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
         let base = ModelChoice {
             connection_id: connection,
             model: self.model.clone(),

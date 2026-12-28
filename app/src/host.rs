@@ -20,14 +20,15 @@ pub struct AppHost {
     #[cfg_attr(not(windows), allow(dead_code))]
     data: PathBuf,
     root: PathBuf,
+    isolated: bool,
     sink: Mutex<Sink>,
     plugins: crate::worker::Client,
 }
 
 impl AppHost {
-    pub fn new(root: PathBuf, data: PathBuf) -> Arc<Self> {
+    pub fn new(root: PathBuf, data: PathBuf, isolated: bool) -> Arc<Self> {
         let plugins = crate::worker::Client::default();
-        Arc::new(Self { data, root, sink: Mutex::default(), plugins })
+        Arc::new(Self { data, root, isolated, sink: Mutex::default(), plugins })
     }
 
     pub fn connect(&self, deliver: impl Fn(HostEvent) + Send + Sync + 'static) {
@@ -70,6 +71,14 @@ impl Host for AppHost {
     fn plugin_reset(&self) -> Result<()> {
         self.plugins.reset();
         Ok(())
+    }
+
+    fn set_auto_start(&self, enabled: bool) -> Result<()> {
+        if self.isolated {
+            return Ok(());
+        }
+        let exe = std::env::current_exe().map_err(|e| Error(format!("无法定位程序路径：{e}")))?;
+        shishi_core::settings::sync_auto_start(enabled, &exe)
     }
 }
 

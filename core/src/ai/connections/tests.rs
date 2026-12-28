@@ -12,6 +12,27 @@ fn api(id: &str) -> Value {
 }
 
 #[test]
+fn opencode_detection_supports_root_and_legacy_resources_cli() {
+    let root = crate::testing::temp_dir("opencode-discovery");
+    let desktop = root.join("opencode-desktop.exe");
+    std::fs::write(&desktop, "desktop").unwrap();
+    let legacy = root.join("resources/opencode-cli.exe");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, "legacy").unwrap();
+    assert_eq!(resolve_opencode_cli("", Some(&desktop), None).as_deref(), Some(legacy.as_path()));
+    let modern = root.join("opencode-cli.exe");
+    std::fs::write(&modern, "modern").unwrap();
+    // Stale saved path falls back to the root CLI next to opencode-desktop.exe.
+    let stale = root.join("resources/missing-cli.exe");
+    assert_eq!(resolve_opencode_cli(&stale.to_string_lossy(), Some(&desktop), None).as_deref(), Some(modern.as_path()));
+    // Picking the desktop exe itself is never returned as the CLI.
+    assert_eq!(
+        resolve_opencode_cli(&desktop.to_string_lossy(), Some(&desktop), None).as_deref(),
+        Some(modern.as_path())
+    );
+}
+
+#[test]
 fn desktop_detection_excludes_legacy_and_deduplicates() {
     let root = crate::testing::temp_dir("dsh-discovery");
     let launcher = root.join("resources/runtime/cli/bin/dsh.cmd");
@@ -212,4 +233,70 @@ async fn credential_replacement_is_not_committed_when_config_save_fails() {
     assert!(get(cleared["connection"]["credential_id"].as_str().unwrap().into()).await.is_none());
     assert!(get(reference).await.is_none());
     assert!(!std::fs::read_to_string(root.join("config.json")).unwrap().contains("synthetic"));
+}
+
+#[test]
+fn antigravity_detection_prefers_cli_and_excludes_desktop_exe() {
+    let root = crate::testing::temp_dir("antigravity-discovery");
+    let desktop = root.join("Antigravity.exe");
+    std::fs::write(&desktop, "desktop").unwrap();
+    let bin = root.join(".local/bin/agy.exe");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, "cli").unwrap();
+    let from_path_dir = root.join("path");
+    std::fs::create_dir_all(&from_path_dir).unwrap();
+    let path_cli = from_path_dir.join("agy.exe");
+    std::fs::write(&path_cli, "path-cli").unwrap();
+    assert_eq!(
+        resolve_antigravity_cli(&desktop.to_string_lossy(), Some(&desktop), Some(root.as_os_str()), None).as_deref(),
+        Some(bin.as_path())
+    );
+    assert_eq!(
+        resolve_antigravity_cli("", Some(&desktop), None, Some(from_path_dir.as_os_str())).as_deref(),
+        Some(path_cli.as_path())
+    );
+    assert_eq!(
+        resolve_antigravity_cli(&path_cli.to_string_lossy(), Some(&desktop), Some(root.as_os_str()), None).as_deref(),
+        Some(path_cli.as_path())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn antigravity_connection_saves_without_models_and_validates_background_routes() {
+    let (root, ctx) = ctx("connections-antigravity");
+    let cli = root.join("agy.exe");
+    std::fs::write(&cli, "fixture").unwrap();
+    let entry = json!({"id":"ag","name":"Antigravity","driver":"antigravity","executable":cli,"models":[]});
+    let saved = save_connection(&ctx, json!({"connection":entry,"expected":null})).await.unwrap();
+    assert_eq!(saved["connection"]["driver"], "antigravity");
+    let reused = save_connection(
+        &ctx,
+        json!({"connection":{"id":"ag-2","name":"Antigravity 2","driver":"antigravity","executable":cli,"models":[]},"expected":null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["connection"]["id"], "ag");
+    let mut cfg = (*ctx.config.get()).clone();
+    assert_eq!(cfg.model_choice("classify").connection_id, "");
+    assert!(validate_connections(&cfg).is_ok());
+    cfg.model_profiles.as_mut().unwrap().analysis = Some(ModelChoice {
+        connection_id: "ag".into(),
+        model: "fixture-ag-model".into(),
+        reasoning_effort: "high".into(),
+    });
+    assert_eq!(validate_connections(&cfg).unwrap_err().0, "请在AI接入中勾选此Antigravity模型");
+    cfg.ai_connections[0].models = vec![json!({"model": "fixture-ag-model"})];
+    assert!(validate_connections(&cfg).is_ok());
+    assert!(open_session(&json!({"driver": "antigravity", "thread_id": "ag-ephemeral"}))
+        .unwrap_err()
+        .0
+        .contains("不保留客户端会话"));
+    // A legacy desktop executable path is never accepted as the background ACP CLI.
+    let desktop = root.join("Antigravity.exe");
+    std::fs::write(&desktop, "desktop").unwrap();
+    cfg.ai_connections[0].executable = desktop.to_string_lossy().into_owned();
+    assert_eq!(validate_connections(&cfg).unwrap_err().0, "未找到Antigravity CLI（agy.exe），请在AI接入中重新检测");
+    let _ = std::fs::remove_dir_all(&root);
 }

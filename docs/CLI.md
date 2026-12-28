@@ -4,7 +4,7 @@ CLI 与图形界面是同一个 `shishi.exe`：带命令（如 `shishi.exe tasks
 
 需要让 agent 操作拾事时，在「使用说明」复制 ShiShi CLI Skill，或让它读取安装目录的 `skills/shishi-cli/SKILL.md`。技能包含命令发现、查询、带版本的修改、异步任务查询及失败核对方式；读取技能本身不会执行操作。
 
-命令默认返回UTF-8 JSON：成功时`ok`为`true`、结果位于`data`；失败时`ok`为`false`、原因位于`error`，进程退出码为1。命令说明、版本号和成功的`handling brief`、`precheck begin`、`precheck brief`、`precheck daily`输出普通文本。
+命令默认返回 UTF-8 JSON：成功时 `ok` 为 `true`、结果位于 `data`；失败时 `ok` 为 `false`、原因位于 `error`，进程退出码为 1。命令说明和版本号输出普通文本。
 
 `shishi.exe` 是图形程序，PowerShell 和 cmd 直接运行它时不等它结束。脚本和 agent 应捕获输出，例如 `$r = & .\shishi.exe backend status` 或 `& .\shishi.exe methods | Out-String`，这样会等待结束并设置 `$LASTEXITCODE`；cmd 中用 `start /wait /b shishi.exe <命令>`。管道和重定向照常可用。安装器不自动修改 PATH，可使用完整路径，或自行把安装目录加入 PATH。
 
@@ -78,14 +78,19 @@ $r = & $ss wait --cursor review --include-existing --events created,evidence_add
 
 事项页右上角可选择Agent和工作目录，也可以直接复制完整提示词，交给能执行本机命令的客户端。在发给外部Agent之前，请核对工作范围、补充要求和本机路径。预研只应读取已授权的资料，使用客户端自身的权限和额度。工具权限仍由客户端控制。
 
-- OpenCode会创建会话并发送启动指令。可选的每日启动通过OpenCode原生自动化执行，到点先检查拾事工作日历，符合条件才新建会话，不切换窗口。日程采用创建时的上班时间；修改后请停用并重新设置。停用只删除本功能登记的OpenCode计划。
+- OpenCode会创建会话并发送启动指令。可选的每日启动由拾事后台按当前工作时段与工作日历自动触发，进入工作时段时新建当天会话并发送启动指令，不切换窗口；修改上班时间后自动生效。
 - Codex会预填第一句，在客户端确认发送；每日任务也需在客户端确认。停用后拾事拒绝旧计划，请在Codex中移除对应日程。
+- Antigravity会唤起客户端并复制首句，在客户端新建对话粘贴发送；每日任务需在客户端确认。停用后拾事拒绝旧计划，请在Antigravity中移除对应日程。
 - DSH会打开客户端并复制完整说明，请在所选项目粘贴发送。其他Agent可直接使用“复制提示词”，无需事先配置接入。
-- 同一拾事实例只接收一个预研会话。停止本次会唤醒当前监听并使本次编号失效，不会关闭外部客户端或停用日程。原有的独立脚本不受拾事管理，切换前请先停用旧监听，避免重复。
+- 同一拾事实例只接收一个预研会话。停止本次会立即通知当前监听暂停并使本次编号失效，当天不再自动启动。仍可手动启动，后续工作日的计划不变。原有的独立脚本不受拾事管理，切换前请先停用旧监听，避免重复。
 
 `precheck begin`为复制模式登记本次会话并返回编号。`precheck brief <启动编号>`返回本轮最新说明。`precheck daily <计划编号>`仅供已登记的客户端日程调用。三者成功时直接输出文本。手动启动的会话也按工作时段监听。
 
-按说明执行`wait --precheck <预研编号>`，每组筛选条件独立续读。监听用`--ignore-client shishi-precheck`排除自身。等待返回`precheck_stopped`、`outside_work_hours`或`backend_stopping`时结束本轮。
+主会话按下发的说明调用`wait --precheck <预研编号> --thread-id <会话编号>`。没有客户端会话编号的复制模式只带`--precheck`。两个编号不参与游标计算，每组筛选条件独立续读。普通`wait`不会更新预研心跳。监听用`--ignore-client shishi-precheck`排除自身。
+
+等待期间视为在线。返回事项后，若10分钟内未再次监听，拾事会在工作时段向原OpenCode会话发送提醒，每10分钟最多一次。仍在调查或已有监听时忽略提醒。空闲时读取最新说明，沿用原游标和本次编号。不会新建会话、抢占前台或重复创建日程。
+
+停止本次或退出拾事时，正在等待的命令会在`instruction`中返回暂停指令。`precheck_stopped`、`outside_work_hours`或`backend_stopping`为真时结束本轮，不自行重启。当天工作时段内重启拾事，会通知已有有效心跳的OpenCode会话继续。Codex和复制模式不自动发消息。
 
 用`tasks get <事项ID>`读取最新的`description`、`ai_precheck`和`updated`。只在预研结论有实质变化时提交新的Markdown全文，标题由拾事显示。以下示例中的123替换为最新版本号。
 
@@ -96,8 +101,6 @@ $r = & $ss wait --cursor review --include-existing --events created,evidence_add
 该命令仅更新独立字段`ai_precheck`，产生`task.updated`，不触发`task.description_changed`。内容相同不写入，事项版本冲突或预研已停止时拒绝写入。
 
 ## 修改数据
-
-Codex桌面端接到处置事项后，先执行`shishi.exe handling brief <处置ID>`读取完整说明。该命令成功时直接输出UTF-8原文；如果当前进程带有`CODEX_THREAD_ID`，拾事会将其记录为这次处置的会话编号，供“继续”按钮打开。命令失败仍按上述JSON格式返回错误。PowerShell调用时保留`| Out-String`，等待命令结束并接住输出。
 
 通用形式为 `shishi.exe call <页面业务方法>`。复杂内容建议使用 JSON 文件或标准输入，避免中文、引号和多行正文在 shell 中被重新解释。
 

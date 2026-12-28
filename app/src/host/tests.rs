@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn events_before_connect_are_kept_in_order() {
-    let host = AppHost::new(PathBuf::from("unused"), PathBuf::from("unused"));
+    let host = AppHost::new(PathBuf::from("unused"), PathBuf::from("unused"), true);
     host.event(HostEvent::Open("a".into()));
     host.event(HostEvent::Exit { restart: false });
     let (tx, rx) = std::sync::mpsc::channel();

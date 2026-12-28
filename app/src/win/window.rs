@@ -297,7 +297,7 @@ pub fn run(owner: Arc<Owner>) -> Result<(), String> {
     event_loop.run(move |event, target, control_flow| {
         match event {
             Event::NewEvents(cause) => {
-                if cause == StartCause::Init && gui() {
+                if cause == StartCause::Init && gui() && !owner.args.autostart {
                     show(&mut view, target, &mut context, live(None, panel.as_ref(), surface.as_ref()), &owner, &proxy);
                 }
                 if view.as_ref().is_some_and(|v| !v.ready && Instant::now() >= v.deadline) {

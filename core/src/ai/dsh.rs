@@ -1,4 +1,4 @@
-//! DSH and OpenCode model discovery and restricted ACP analysis rounds.
+//! DSH, OpenCode and Antigravity model discovery and restricted ACP analysis rounds.
 //! The native tool loop owns one process per request.
 
 use std::fs;
@@ -16,20 +16,23 @@ use crate::config::Connection as AiConnection;
 
 const RPC: Duration = Duration::from_secs(20);
 
-/// Remove only the per-request directory this process created, on every
-/// exit path; never the shared analysis workdir or the user's DSH home.
-pub(crate) struct JobCleanup(pub(crate) PathBuf);
+/// Remove only the per-request directories this process created, on every
+/// exit path; never the shared analysis workdir or the user's own profile.
+pub(crate) struct JobCleanup(pub(crate) PathBuf, Option<PathBuf>);
 
 impl Drop for JobCleanup {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        if let Some(extra) = &self.1 {
+            let _ = fs::remove_dir_all(extra);
+        }
     }
 }
 
 pub(crate) fn job(root: &Path, area: &str) -> Result<JobCleanup, String> {
     let dir = root.join(area).join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(JobCleanup(dir))
+    Ok(JobCleanup(dir, None))
 }
 
 pub struct Acp;
@@ -89,7 +92,49 @@ pub(crate) fn model_route(value: &str) -> (String, String) {
 fn opencode_launch(connection: &AiConnection, dir: &Path) -> Result<AcpLaunch, String> {
     fs::write(dir.join("opencode.json"), include_bytes!("../../../config/opencode-analysis.json"))
         .map_err(|e| e.to_string())?;
-    Ok(AcpLaunch::new(&connection.executable).arg("acp").cwd(dir))
+    let exe = if Path::new(&connection.executable).is_file() {
+        connection.executable.clone()
+    } else {
+        super::connections::detect_opencode(&connection.executable)["candidates"][0]["path"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| connection.executable.clone())
+    };
+    Ok(AcpLaunch::new(exe).arg("acp").cwd(dir))
+}
+
+/// Isolate Antigravity analysis in a disposable app-data directory under
+/// `~/.gemini` with deny-all built-in tool rules and a `tools: []` custom agent,
+/// keeping the user's OAuth sign-in while leaving zero conversations behind.
+fn antigravity_launch(connection: &AiConnection, cleanup: &mut JobCleanup) -> Result<AcpLaunch, String> {
+    let dir = &cleanup.0;
+    let agents = dir.join(".agents/agents");
+    fs::create_dir_all(&agents).map_err(|e| e.to_string())?;
+    fs::write(agents.join("shishi-analysis.md"), include_bytes!("../../../config/antigravity-analysis.md"))
+        .map_err(|e| e.to_string())?;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .ok_or_else(|| "无法定位用户目录以隔离Antigravity分析环境".to_string())?;
+    let iso_name = format!("shishi-agy-{}", uuid::Uuid::new_v4().simple());
+    let iso_dir = home.join(".gemini").join(&iso_name);
+    fs::create_dir_all(&iso_dir).map_err(|e| e.to_string())?;
+    cleanup.1 = Some(iso_dir.clone());
+    let settings = json!({
+        "permissions": {
+            "deny": [
+                "read_file(*)",
+                "write_file(*)",
+                "command(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)"
+            ]
+        }
+    });
+    fs::write(iso_dir.join("settings.json"), settings.to_string()).map_err(|e| e.to_string())?;
+    let exe = super::connections::antigravity_cli(&connection.executable)
+        .ok_or_else(|| "未找到Antigravity CLI（agy.exe），请在AI接入中重新检测".to_string())?;
+    Ok(AcpLaunch::new(exe).args(["acp", "--stdio", "--app-data-dir", &iso_name, "--agent", "shishi-analysis"]).cwd(dir))
 }
 
 fn readiness(c: &AiConnection, job: &Path, workdir: &Path) -> Result<shishi_acp::dsh::ReadinessConfig, String> {
@@ -191,22 +236,27 @@ impl AnalysisProcess {
         let (cancel, deadline) = (r.flag(), r.deadline);
         remaining(cancel, deadline)?;
         validate(c, &r.route.model)?;
-        let cleanup = job(&r.root, "ai-work")?;
-        let (launch, workdir, dsh_home) = if c.driver == "opencode" {
-            (opencode_launch(c, &cleanup.0)?, cleanup.0.clone(), None)
-        } else {
-            let home = home()?;
-            let workdir = super::prompt::analysis_workdir(&r.root, &r.config).map_err(|e| e.0)?;
-            fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
-            let profile = materialize_profile(&cleanup.0.join("profile"), &home)?;
-            let readiness = profile.readiness(Path::new(&c.executable), &home, &workdir);
-            shishi_acp::dsh::check_readiness_until(&readiness, deadline, cancel)
-                .map_err(|e| remaining(cancel, deadline).err().unwrap_or_else(|| e.guidance(&readiness)))?;
-            remaining(cancel, deadline)?;
-            let launch = profile.analysis_launch(Path::new(&c.executable), &workdir, &home);
-            (console_safe_launch(launch, &cleanup.0)?, workdir, Some(home))
+        let mut cleanup = job(&r.root, "ai-work")?;
+        let (launch, workdir, dsh_home, policy) = match c.driver.as_str() {
+            "opencode" => (opencode_launch(c, &cleanup.0)?, cleanup.0.clone(), None, PermissionPolicy::DenyAll),
+            "antigravity" => {
+                let workdir = cleanup.0.clone();
+                (antigravity_launch(c, &mut cleanup)?, workdir, None, PermissionPolicy::AllowSubmitOnly)
+            }
+            _ => {
+                let home = home()?;
+                let workdir = super::prompt::analysis_workdir(&r.root, &r.config).map_err(|e| e.0)?;
+                fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
+                let profile = materialize_profile(&cleanup.0.join("profile"), &home)?;
+                let readiness = profile.readiness(Path::new(&c.executable), &home, &workdir);
+                shishi_acp::dsh::check_readiness_until(&readiness, deadline, cancel)
+                    .map_err(|e| remaining(cancel, deadline).err().unwrap_or_else(|| e.guidance(&readiness)))?;
+                remaining(cancel, deadline)?;
+                let launch = profile.analysis_launch(Path::new(&c.executable), &workdir, &home);
+                (console_safe_launch(launch, &cleanup.0)?, workdir, Some(home), PermissionPolicy::DenyAll)
+            }
         };
-        let client = AcpClient::spawn(&launch, PermissionPolicy::DenyAll).map_err(|e| e.to_string())?;
+        let client = AcpClient::spawn(&launch, policy).map_err(|e| e.to_string())?;
         with_deadline(&client, cancel, deadline, || {
             client.initialize(RPC.min(remaining(cancel, deadline)?)).map_err(initialize_failed)
         })?;
@@ -218,7 +268,7 @@ impl AnalysisProcess {
         remaining(cancel, deadline)?;
         let job = self.cleanup.0.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(&job).map_err(|e| e.to_string())?;
-        let _cleanup = JobCleanup(job.clone());
+        let _cleanup = JobCleanup(job.clone(), None);
         let (provider, model) = model_route(&r.route.model);
         let spec = shishi_acp::submit::AnalysisSpec {
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -227,7 +277,7 @@ impl AnalysisProcess {
             prompt: round.prompt.into(),
             images: round.images.to_vec(),
             // OpenCode binds a submit server to its directory for the lifetime of the process.
-            workdir: if self.dsh_home.is_none() { job.clone() } else { self.workdir.clone() },
+            workdir: if r.route.connection.driver == "opencode" { job.clone() } else { self.workdir.clone() },
             app_exe: std::env::current_exe().map_err(|e| e.to_string())?,
             model: Some((provider, model)),
             effort: (!r.route.effort.is_empty()).then(|| r.route.effort.clone()),
@@ -313,29 +363,36 @@ impl Driver for Acp {
     fn analyze(&self, job: &Job, context: Option<&mut dyn Context>, event: &mut dyn FnMut(Event)) -> Reply {
         remaining(job.flag(), job.deadline)?;
         let mut process = Process { connection: &job.route.connection, current: None };
-        let label = if process.connection.driver == "opencode" { "OpenCode" } else { "DSH" };
+        let label = match process.connection.driver.as_str() {
+            "opencode" => "OpenCode",
+            "antigravity" => "Antigravity",
+            _ => "DSH",
+        };
         native::analyze(job, context, event, label, &mut process)
     }
 }
 
 /// The model catalog the launcher advertises.
 pub fn models(c: &AiConnection, root: &Path) -> Result<Value, String> {
-    let opencode = c.driver == "opencode";
-    let (client, profile) = if opencode {
-        let profile = job(root, "tmp")?;
-        let launch = opencode_launch(c, &profile.0)?;
+    // Declare `profile` before `client` so an early `?` shuts down the child
+    // process before `JobCleanup` deletes its working and app-data directories.
+    let (profile, client, cwd) = if matches!(c.driver.as_str(), "opencode" | "antigravity") {
+        let mut profile = job(root, "tmp")?;
+        let cwd = profile.0.clone();
+        let launch =
+            if c.driver == "antigravity" { antigravity_launch(c, &mut profile)? } else { opencode_launch(c, &cwd)? };
         let client = AcpClient::spawn(&launch, PermissionPolicy::DenyAll).map_err(|e| e.to_string())?;
         client.initialize(RPC).map_err(initialize_failed)?;
-        (client, profile)
+        (profile, client, cwd)
     } else {
         let readiness = status(c, root).map_err(|e| format!("就绪检查失败：{e}"))?;
         if readiness["ready"] != true {
             return Err(readiness["status"].as_str().unwrap_or("Harness 未就绪").into());
         }
-        discovery_client(c, root, root)?
+        let (client, profile) = discovery_client(c, root, root)?;
+        (profile, client, root.to_path_buf())
     };
-    let cwd = if opencode { profile.0.as_path() } else { root };
-    let session = client.new_session(cwd, &[], RPC).map_err(|e| format!("ACP session/new 失败：{e}"))?;
+    let session = client.new_session(&cwd, &[], RPC).map_err(|e| format!("ACP session/new 失败：{e}"))?;
     let efforts = |choices: &[shishi_acp::client::ConfigChoice]| {
         choices
             .iter()
@@ -354,10 +411,15 @@ pub fn models(c: &AiConnection, root: &Path) -> Result<Value, String> {
         }
     }
     let current = session.current_model_route();
-    if opencode {
-        client.delete_session(&session.session_id, RPC).map_err(|e| e.to_string())?;
+    match c.driver.as_str() {
+        "opencode" => client.delete_session(&session.session_id, RPC).map_err(|e| e.to_string())?,
+        "antigravity" => {
+            let _ = client.close_session(&session.session_id, RPC);
+        }
+        _ => {}
     }
     client.shutdown();
+    drop(profile);
     Ok(
         json!({"models":models,"efforts":efforts(session.effort_choices()),"current":current.map(|(p,m)|json!({"provider":p,"model":m}))}),
     )
@@ -365,16 +427,19 @@ pub fn models(c: &AiConnection, root: &Path) -> Result<Value, String> {
 
 /// A background ACP route needs the launcher and a model.
 pub fn validate(c: &AiConnection, model: &str) -> Result<(), String> {
-    if !Path::new(&c.executable).is_file() {
-        return Err(if c.driver == "opencode" {
-            "未找到OpenCode CLI，请在AI接入中重新检测"
-        } else {
-            "未找到桌面 Harness 启动器，请选择新版 dsh.cmd"
+    let exe = Path::new(&c.executable);
+    let usable = exe.is_file() && (c.driver != "antigravity" || !super::connections::is_antigravity_desktop(exe));
+    if !usable {
+        return Err(match c.driver.as_str() {
+            "opencode" => "未找到OpenCode CLI，请在AI接入中重新检测",
+            "antigravity" => "未找到Antigravity CLI（agy.exe），请在AI接入中重新检测",
+            _ => "未找到桌面 Harness 启动器，请选择新版 dsh.cmd",
         }
         .into());
     }
-    if c.driver == "opencode" && !c.models.iter().any(|m| m["model"] == model) {
-        return Err("请在AI接入中勾选此OpenCode模型".into());
+    if matches!(c.driver.as_str(), "opencode" | "antigravity") && !c.models.iter().any(|m| m["model"] == model) {
+        let label = if c.driver == "antigravity" { "Antigravity" } else { "OpenCode" };
+        return Err(format!("请在AI接入中勾选此{label}模型"));
     }
     if model.is_empty() {
         return Err("请填写 Harness 模型编号".into());

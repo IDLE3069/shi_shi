@@ -234,10 +234,17 @@ test('resident setup, prompt copy and active state share the offline agent picke
   await page.fill('#handling-instructions', '先核实期限');
   await page.locator('[data-handle="preview"]').click();
   await page.getByText('完整说明', { exact: true }).waitFor();
-  await page.evaluate(() => syncPrecheck({ waiting: true, can_open: true, last: 1 }));
+  await page.evaluate(() => syncPrecheck({ waiting: true, active: true, can_open: true, last: 1 }));
   assert.equal(await page.locator('#precheck-label').textContent(), 'AI预研中');
   assert.equal(await page.locator('#precheck-start').isVisible(), false);
   assert.ok(await page.locator('#precheck-stop').isVisible());
+  await page.evaluate(() => syncPrecheck({ waiting: false, active: true, last: 1 }));
+  assert.equal(await page.locator('#precheck-label').textContent(), 'AI预研中');
+  await page.evaluate(() => syncPrecheck({ waiting: false, active: false, last: 1 }));
+  assert.equal(await page.locator('#precheck-label').textContent(), '预研已暂停');
+  await page.evaluate(() => syncPrecheck(null, true));
+  assert.equal(await page.locator('#precheck-label').textContent(), '预研已暂停');
+  assert.ok(await page.locator('#precheck-start').isVisible());
   await page.evaluate(() => syncPrecheck(null));
   assert.equal(await page.locator('#precheck-label').textContent(), '常驻预研');
   await page.locator('#precheck-start').click();
@@ -258,7 +265,7 @@ test('resident setup, prompt copy and active state share the offline agent picke
   assert.deepEqual(errors, []);
 });
 
-test('one click uses the saved project and model, never an old note or an unavailable choice', async (t) => {
+test('handling always confirms the saved project and model without reusing instructions', async (t) => {
   const { page, errors } = await offlinePage(t);
   await page.evaluate(() => {
     state = { tasks: [{ id: 't' }], handling: [], config: {}, updates: { status: 'idle' } };
@@ -298,6 +305,10 @@ test('one click uses the saved project and model, never an old note or an unavai
   await page.fill('#handling-instructions', '只限本次');
   await submit.click();
   await start.click();
+  assert.equal((await starts()).length, 1);
+  assert.equal(await page.locator('#handling-instructions').inputValue(), '');
+  assert.equal(await page.locator('.handling-split button').count(), 1);
+  await submit.click();
   const launches = await starts();
   assert.equal(launches.length, 2);
   assert.equal(launches[0].instructions,'只限本次');
@@ -306,8 +317,9 @@ test('one click uses the saved project and model, never an old note or an unavai
   assert.equal(launches[1].effort,'max');
   assert.equal(launches[1].cwd,'D:/sample');
   assert.equal(await submit.count(),0);
-  await page.locator('.handling-split [aria-label="启动设置"]').click();
+  await start.click();
   assert.equal(await page.locator('#handling-effort').textContent(),'max');
+  assert.equal(await page.locator('#handling-project').getAttribute('title'),'D:/sample');
   await page.locator('#handling-project').click();
   await page.locator('.handling-menu [data-project="p"]').click();
   assert.equal(await page.locator('#handling-model').textContent(),'跟随客户端');

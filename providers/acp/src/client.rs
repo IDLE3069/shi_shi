@@ -94,6 +94,8 @@ fn launcher(program: &Path, args: &[OsString]) -> Result<Command, ClientError> {
 pub enum PermissionPolicy {
     /// Analysis: answer every permission request with a reject option.
     DenyAll,
+    /// Analysis on ACP servers that gate MCP calls: allow only `shishi_submit/submit_analysis` once.
+    AllowSubmitOnly,
     /// Handling: hold requests until the caller explicitly picks an option.
     Surface,
 }
@@ -156,7 +158,9 @@ impl SessionInfo {
     }
 
     pub fn effort_option(&self) -> Option<&ConfigOption> {
-        self.config_options.iter().find(|opt| matches!(opt.id.as_str(), "reasoning_effort" | "effort"))
+        self.config_options
+            .iter()
+            .find(|opt| matches!(opt.id.as_str(), "reasoning_effort" | "effort" | "thought_level"))
     }
 
     pub fn effort_choices(&self) -> &[ConfigChoice] {
@@ -650,6 +654,7 @@ impl AcpClient {
             })
         });
         let options = options.collect::<Vec<_>>();
+        let allow_once = options.iter().find(|o| o.kind == "allow_once").map(|o| o.option_id.clone());
         let reject = options.iter().find(|o| o.kind.starts_with("reject")).map(|o| o.option_id.clone());
         match (params["sessionId"].as_str(), self.policy) {
             (Some(session), PermissionPolicy::Surface) if !options.is_empty() => {
@@ -661,7 +666,12 @@ impl AcpClient {
                 };
                 self.permissions.lock().unwrap().insert(id.to_string(), pending);
             }
-            (Some(_), PermissionPolicy::DenyAll) if reject.is_some() => {
+            (Some(_), PermissionPolicy::AllowSubmitOnly)
+                if is_shishi_submit_permission(&params["toolCall"]) && allow_once.is_some() =>
+            {
+                let _ = self.reply(id, json!({"outcome": {"outcome": "selected", "optionId": allow_once}}));
+            }
+            (Some(_), PermissionPolicy::DenyAll | PermissionPolicy::AllowSubmitOnly) if reject.is_some() => {
                 let _ = self.reply(id, json!({"outcome": {"outcome": "selected", "optionId": reject}}));
             }
             _ => drop(self.reply(id, json!({"outcome": {"outcome": "cancelled"}}))),
@@ -687,6 +697,34 @@ impl Drop for AcpClient {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Match only `shishi_submit`'s `submit_analysis` tool, accepting direct MCP
+/// tool names and wrapped `rawInput`/`args` payloads only for `call_mcp_tool`
+/// or unnamed non-builtin calls.
+fn is_shishi_submit_permission(tool_call: &Value) -> bool {
+    let name = tool_call["name"].as_str();
+    if matches!(
+        name,
+        Some(
+            "mcp__shishi_submit__submit_analysis" | "shishi_submit__submit_analysis" | "shishi_submit_submit_analysis"
+        )
+    ) {
+        return true;
+    }
+    let wrapper_allowed = match name {
+        Some("call_mcp_tool") => true,
+        Some(_) => false,
+        None => matches!(tool_call["kind"].as_str(), None | Some("other")),
+    };
+    if !wrapper_allowed {
+        return false;
+    }
+    let wrapped = |obj: &Value| {
+        obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str) == Some("shishi_submit")
+            && obj.get("ToolName").or_else(|| obj.get("toolName")).and_then(Value::as_str) == Some("submit_analysis")
+    };
+    wrapped(&tool_call["rawInput"]) || wrapped(&tool_call["args"])
 }
 
 /// Flatten config options; grouped choices carry their group name.

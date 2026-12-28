@@ -1,8 +1,9 @@
-//! Blocking HTTPS over one shared reqwest runtime. One deadline covers the
-//! whole call; the cancel flag is polled while waiting. Plain `http://` is
-//! accepted only for loopback in test builds.
+//! Blocking HTTP/HTTPS over one shared reqwest runtime. One deadline covers
+//! the whole call; the cancel flag is polled while waiting. Plain `http://` is
+//! accepted only for loopback and private LAN hosts.
 
 use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -88,17 +89,43 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Plain `http://` to loopback in this crate's tests and in test builds of
-/// crates enabling `loopback-http`.
-pub(crate) const LOOPBACK_HTTP: bool = cfg!(any(test, feature = "loopback-http"));
-
-fn loopback(url: &reqwest::Url) -> bool {
-    url.host_str().is_some_and(|h| ["localhost", "127.0.0.1", "[::1]"].contains(&h))
+fn private_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
 }
 
-/// HTTPS, or plain HTTP to loopback when [`LOOPBACK_HTTP`].
+fn private_ipv6(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || (ip.segments()[0] & 0xfe00) == 0xfc00
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || ip.to_ipv4_mapped().is_some_and(private_ipv4)
+}
+
+fn parse_ipv6(host: &str) -> Option<Ipv6Addr> {
+    host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse().ok())
+}
+
+fn loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || parse_ipv6(host).is_some_and(|ip| ip.is_loopback())
+}
+
+fn local_network(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    loopback(url)
+        || host.ends_with(".local")
+        || host.parse::<Ipv4Addr>().is_ok_and(private_ipv4)
+        || parse_ipv6(host).is_some_and(private_ipv6)
+}
+
+/// HTTPS, or plain HTTP to loopback / private LAN hosts.
 pub(crate) fn allowed(url: &reqwest::Url) -> bool {
-    url.scheme() == "https" || LOOPBACK_HTTP && url.scheme() == "http" && loopback(url)
+    url.scheme() == "https" || url.scheme() == "http" && local_network(url)
 }
 
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
@@ -113,19 +140,17 @@ fn handle() -> tokio::runtime::Handle {
         return handle;
     }
     #[cfg(any(test, feature = "loopback-http"))]
-    {
-        // Application tests can drop their own runtime between calls.
+    if RUNTIME.get().is_none() {
         static TEST: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         let rt = TEST.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap()
         });
-        return rt.handle().clone();
+        use_runtime(rt.handle().clone());
     }
-    #[cfg(not(any(test, feature = "loopback-http")))]
     RUNTIME.get().cloned().expect("HTTP runtime registered")
 }
 
-/// One client per proxy setting; redirects stay on HTTPS.
+/// One client per proxy setting; redirects stay within allowed URLs and never downgrade HTTPS.
 fn client(proxy: Option<String>) -> Result<reqwest::Client, HttpError> {
     static CLIENT: Mutex<Option<(Option<String>, reqwest::Client)>> = Mutex::new(None);
     let mut cached = CLIENT.lock().unwrap();
@@ -134,8 +159,17 @@ fn client(proxy: Option<String>) -> Result<reqwest::Client, HttpError> {
     }
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .https_only(!LOOPBACK_HTTP)
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.stop()
+            } else if !allowed(attempt.url())
+                || (attempt.previous().iter().any(|u| u.scheme() == "https") && attempt.url().scheme() != "https")
+            {
+                attempt.error("redirect to disallowed URL")
+            } else {
+                attempt.follow()
+            }
+        }))
         .retry(reqwest::retry::never())
         .http1_only()
         .user_agent("ShiShi/1.0");

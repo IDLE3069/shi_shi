@@ -12,7 +12,7 @@ pub(super) fn option(o: &mut Options, flag: &str, args: &mut impl Iterator<Item 
     let key = flag.trim_start_matches('-').replace('-', "_");
     match flag {
         "--cursor" => o.cursor = Some(value()?),
-        "--precheck" => {
+        "--precheck" | "--thread-id" => {
             o.wait.insert(key, value()?.into());
         }
         "--work-hours-only" | "--stop-outside-work-hours" | "--include-existing" | "--no-task-snapshot" => {
@@ -121,7 +121,9 @@ pub(super) fn run(o: Options, delivered: &mut bool) -> Result<(), String> {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let mut init = p.clone();
-                init.as_object_mut().unwrap().remove("precheck");
+                let params = init.as_object_mut().unwrap();
+                params.remove("precheck");
+                params.remove("thread_id");
                 init["initialize"] = true.into();
                 let c = Cursor::from_reply(&call("events_query", init)?)?;
                 crate::storage::write_json(path, &c)?;

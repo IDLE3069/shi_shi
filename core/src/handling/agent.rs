@@ -35,9 +35,10 @@ pub trait Backends: Send + Sync {
     fn agent(&self, c: &Connection, root: &Path) -> Result<Box<dyn Agent>>;
     /// The local projects offered by the selected desktop client.
     fn projects(&self, driver: &str) -> Result<Vec<Value>>;
-    /// Bring the session up in the desktop app; DSH only raises its window.
+    /// Bring the session up in the desktop app; DSH and Antigravity only raise their window.
     fn open(&self, c: &Connection, thread: &str) -> Result<()>;
     fn opencode_desktop(&self) -> bool;
+    fn antigravity_desktop(&self) -> bool;
     fn opencode(&self, c: &Connection, method: &str, path: &str, data: Value) -> Result<Value>;
     fn compose(&self, cwd: &Path, prompt: &str) -> Result<()>;
 }
@@ -103,6 +104,10 @@ impl Backends for Native {
         crate::ai::connections::windows::opencode_desktop().is_some()
     }
 
+    fn antigravity_desktop(&self) -> bool {
+        crate::ai::connections::windows::antigravity_desktop().is_some()
+    }
+
     fn opencode(&self, c: &Connection, method: &str, path: &str, data: Value) -> Result<Value> {
         // Use the desktop CLI for batch launchers: --data needs literal JSON quotes.
         let exe = |s: &str| Path::new(s).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
@@ -150,6 +155,7 @@ impl Backends for Native {
                     .ok_or_else(|| Error::new("无法定位OpenCode数据目录"))?;
                 opencode_projects(&data.join("opencode").join(file))
             }
+            "antigravity" => Ok(vec![]),
             _ => crate::ai::codex::projects().map_err(Error),
         }
     }
@@ -158,6 +164,7 @@ impl Backends for Native {
         match c.driver.as_str() {
             "codex" => crate::ai::codex::open_session(thread),
             "opencode" => crate::ai::connections::open_opencode_session(thread),
+            "antigravity" => crate::ai::connections::open_antigravity(),
             "dsh" if crate::process::shell_open("dsh://open") => Ok(()),
             "dsh" => Err("无法唤起 DSH，请手动打开".into()),
             _ => Err(crate::ai::provider::unsupported(c)),

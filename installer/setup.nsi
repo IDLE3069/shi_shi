@@ -124,7 +124,19 @@ Function WaitFree
  MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "拾事仍在运行。是否强制退出拾事（包括后台）并继续安装？$\r$\n$\r$\n正在执行的任务会停止，已保存的数据保留。" IDYES close_running
  Goto give_up
  close_running:
- DetailPrint "正在退出当前安装目录的拾事及后台..."
+ DetailPrint "正在通知当前安装目录的拾事及后台退出..."
+ nsExec::Exec /TIMEOUT=10000 '"$INSTDIR\shishi.exe" --root "$INSTDIR" backend stop --force'
+ Pop $0
+ StrCpy $R0 0
+ ${DoWhile} $R0 < 25
+  !insertmacro Free "$INSTDIR\shishi.exe"
+  ${If} $0 == 1
+   Return
+  ${EndIf}
+  Sleep 200
+  IntOp $R0 $R0 + 1
+ ${Loop}
+ DetailPrint "拾事未在等待内退出，正在强制结束占用..."
  System::Call 'rstrtmgr::RmStartSession(*i .r1, i 0, w .r2) i.r0'
  ${If} $0 == 0
   System::Call '*(&w${NSIS_MAX_STRLEN} "$INSTDIR\shishi.exe") p.r3'
@@ -137,10 +149,15 @@ Function WaitFree
   ${EndIf}
   System::Call 'rstrtmgr::RmEndSession(i r1)'
  ${EndIf}
- !insertmacro Free "$INSTDIR\shishi.exe"
- ${If} $0 == 1
-  Return
- ${EndIf}
+ StrCpy $R0 0
+ ${DoWhile} $R0 < 10
+  !insertmacro Free "$INSTDIR\shishi.exe"
+  ${If} $0 == 1
+   Return
+  ${EndIf}
+  Sleep 200
+  IntOp $R0 $R0 + 1
+ ${Loop}
  DetailPrint "拾事未能退出，安装已停止。"
  MessageBox MB_ICONEXCLAMATION "拾事未能退出，安装已停止。请结束占用后重新运行安装包。" /SD IDOK
  give_up:
@@ -303,6 +320,7 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $0 == $INSTDIR
    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Shishi"
    Delete "$DESKTOP\拾事.lnk"
    Delete "$SMPROGRAMS\拾事.lnk"
   ${EndIf}

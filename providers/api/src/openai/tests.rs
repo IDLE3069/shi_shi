@@ -582,6 +582,8 @@ fn base_urls_are_https_and_plain() {
     );
     for bad in [
         "http://api.example.com",
+        "http://172.32.0.1/v1",
+        "http://8.8.8.8/v1",
         "https://a.example/v1?x=1",
         "https://u:p@a.example",
         "https://a.example/v1/models",
@@ -590,5 +592,13 @@ fn base_urls_are_https_and_plain() {
     ] {
         assert!(Endpoint::parse(bad).is_err(), "{bad}");
     }
-    assert!(Endpoint::parse("http://127.0.0.1:9/v1").is_ok());
+    for local in [
+        "http://127.0.0.1:9/v1",
+        "http://localhost:8080/v1",
+        "http://192.168.1.2:8080/v1",
+        "http://10.0.0.2:8080/v1",
+        "http://172.16.0.2:8080/v1",
+    ] {
+        assert!(Endpoint::parse(local).is_ok(), "{local}");
+    }
 }

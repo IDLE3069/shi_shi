@@ -1,4 +1,4 @@
-// Codex opens a draft, OpenCode accepts a prompt, DSH runs the first turn.
+// Codex opens a draft, Antigravity copies a kickoff and raises the window, OpenCode accepts a prompt, DSH runs the first turn.
 
 const handlingLabels = {
   waiting: '等待按回车',
@@ -7,7 +7,8 @@ const handlingLabels = {
   failed: '启动失败',
   interrupted: '首轮已中断',
 };
-const handlingClient = (r) => ({ codex: 'Codex', dsh: 'DSH', opencode: 'OpenCode' })[r.driver ?? r.connection.driver];
+const handlingClient = (r) =>
+  ({ codex: 'Codex', dsh: 'DSH', opencode: 'OpenCode', antigravity: 'Antigravity' })[r.driver ?? r.connection.driver];
 const taskRun = (id) => (state?.handling || []).find((r) => r.task_id === id);
 let handlingChoices = null,
   lastHandlingDriver = '';
@@ -18,8 +19,10 @@ function handlingButton(id) {
   const r = taskRun(id), busy = handlingStarting.has(id) || r?.status === 'running',
     resume = r && (r.thread_id || r.status === 'waiting'),
     label = busy ? 'AI 处置中' : resume ? '在 ' + handlingClient(r) + ' 中继续' : 'AI一键处置';
-  const action = resume ? 'data-handling-menu="restart" aria-expanded="false" aria-haspopup="menu"' : 'data-handle="restart"';
-  return `<div class="handling-split"><button class="ai-dispose" data-handle="start" data-task-id="${esc(id)}"><span class="ai-mark">${icon('prompts')}</span>${label}</button>${busy ? '' : `<button class="ai-dispose" ${action} data-task-id="${esc(id)}" aria-label="${resume ? '重新处置' : '启动设置'}">${icon('chevron')}</button>`}</div>`;
+  const restart = resume && !busy
+    ? `<button class="ai-dispose" data-handling-menu="restart" data-task-id="${esc(id)}" aria-label="重新处置" aria-expanded="false" aria-haspopup="menu">${icon('chevron')}</button>`
+    : '';
+  return `<div class="handling-split"><button class="ai-dispose" data-handle="start" data-task-id="${esc(id)}"><span class="ai-mark">${icon('prompts')}</span>${label}</button>${restart}</div>`;
 }
 function handlingBadge(id) {
   const r = taskRun(id);
@@ -32,7 +35,11 @@ function handlingNote(t) {
   if (!r || r.status === 'running') return '';
   const where = r.status === 'failed' ? handlingLabels.failed : r.thread_id
     ? `已交给 ${esc(handlingClient(r))}${r.project_name ? ` · ${esc(r.project_name)}` : ''}`
-    : r.status === 'waiting' ? `等你在 ${handlingClient(r)} 按回车` : esc(handlingLabels[r.status] || r.status);
+    : r.status === 'waiting'
+      ? r.driver === 'antigravity'
+        ? '等你在Antigravity粘贴并发送'
+        : `等你在 ${handlingClient(r)} 按回车`
+      : esc(handlingLabels[r.status] || r.status);
   return `<section class="handling-note"><span class="helper">${where}</span>${r.error ? `<span class="helper error-text">${esc(r.error)}</span>` : ''}</section>`;
 }
 
@@ -85,7 +92,7 @@ function handlingMenuItems(kind, query) {
         ),
       )
       .join('');
-    return handlingConnection(handlingChoices.pick.connection).driver === 'opencode'
+    return ['opencode', 'antigravity'].includes(handlingConnection(handlingChoices.pick.connection).driver)
       ? projects + option('data-handle="folder"', false, '<span>浏览本机目录…</span>')
       : projects;
   }
@@ -167,7 +174,12 @@ async function chooseHandlingConnection(id) {
   const previous = last && list.find((p) => launcherIdentity(p.cwd) === launcherIdentity(last.cwd));
   const project = suggested ?? previous ?? list[0];
   if (project) c.project = project.id;
-  if (agent.driver === 'opencode' && c.folder) selectHandlingFolder(c, c.folder);
+  const local = ['opencode', 'antigravity'].includes(agent.driver);
+  if (local && c.folder) selectHandlingFolder(c, c.folder);
+  else if (local && !c.project && last?.cwd) {
+    const parts = last.cwd.replaceAll('\\', '/').split('/').filter(Boolean);
+    selectHandlingFolder(c, { id: last.cwd, cwd: last.cwd, name: parts.at(-1) ?? last.cwd });
+  }
   restoreHandlingPick();
 }
 document.addEventListener('click', (e) => {
@@ -183,7 +195,7 @@ document.addEventListener('click', (e) => {
     if (b.dataset.project === undefined) return;
     if (c.project === b.dataset.project) return;
     c.project = b.dataset.project;
-    if (handlingConnection(c.pick.connection).driver === 'opencode') c.folder = handlingProject();
+    if (['opencode', 'antigravity'].includes(handlingConnection(c.pick.connection).driver)) c.folder = handlingProject();
     return restoreHandlingPick();
   }
   if (kind === 'agent') {
@@ -230,15 +242,15 @@ document.addEventListener(
 
 function syncHandlingStart() {
   const c = handlingChoices, project = handlingProject(), agent = handlingConnection(c.pick.connection);
-  const client = handlingClient(agent), local = agent.driver === 'opencode';
+  const client = handlingClient(agent), local = ['opencode', 'antigravity'].includes(agent.driver);
   const model = agent.models.find((m) => m.model === c.pick.model);
   const levels = model && model.supportedReasoningEfforts ? model.supportedReasoningEfforts.map((e) => e.reasoningEffort) : [];
   c.efforts = ['', ...levels.filter((v) => v !== 'default')];
-  c.invalid = c.pick.model && !model ? '模型已不可用，请重新选择' :
+  const invalid = c.pick.model && !model ? '模型已不可用，请重新选择' :
     !c.efforts.includes(c.pick.effort) ? '推理强度已不可用，请重新选择' : '';
   const field = $('#handling-project');
   if (!field) return;
-  $('#handling-models').hidden = !local && (c.precheck || client !== 'DSH');
+  $('#handling-models').hidden = agent.driver !== 'opencode' && (c.precheck || client !== 'DSH');
   $('#handling-effort').hidden = !levels.length && !c.pick.effort;
   const names = {
     agent: agent.name,
@@ -258,28 +270,23 @@ function syncHandlingStart() {
     ? `读取 ${client} 项目失败：${c.error}`
     : !local && c.list && !c.list.length
       ? `请先在 ${client} 中添加项目。`
-      : c.invalid;
+      : invalid;
   note.hidden = !note.textContent;
   note.classList.toggle('error-text', Boolean(note.textContent));
   const submit = $(c.precheck ? '#precheck-start' : '#dialog [data-handle="submit"]');
-  submit.disabled = !project || Boolean(c.invalid);
+  submit.disabled = !project || Boolean(invalid);
   if (c.precheck) {
     $('#precheck-daily').parentElement.hidden = client === 'DSH' || Boolean(c.daily);
-    submit.textContent = client === 'DSH' ? '打开DSH并复制' : '启动预研';
+    submit.textContent =
+      client === 'DSH' ? '打开DSH并复制' : client === 'Antigravity' ? '打开Antigravity并复制' : '启动预研';
   }
 }
-async function beginHandling(id, quick = false) {
+async function beginHandling(id) {
   const p = await rpc('handling_prepare', { task_id: id });
   const last = p.picks[0];
   const agent = p.connections.find((c) => last ? c.id === last.connection_id : c.driver === lastHandlingDriver) ?? p.connections[0];
   if (!agent) throw Error('请先在设置中添加可用的处置客户端');
   handlingChoices = p;
-  await chooseHandlingConnection(agent.id);
-  if (p !== handlingChoices) return;
-  const project = handlingProject();
-  if (quick && last && agent.id === last.connection_id && project && !p.error && !p.invalid &&
-    (!p.suggested || p.suggested === project.id) && launcherIdentity(project.cwd) === launcherIdentity(last.cwd))
-    return launchHandling(id, '');
   setModal(
     `<h2>AI一键处置</h2>${handlingFields}
     <div class="handling-fields"><label for="handling-instructions">补充说明</label>
@@ -287,7 +294,7 @@ async function beginHandling(id, quick = false) {
     ${handlingFooter}<button data-action="close">取消</button>
       <button class="primary" data-handle="submit" data-task-id="${esc(id)}" disabled>启动处置</button></div>`,
   );
-  syncHandlingStart();
+  return chooseHandlingConnection(agent.id);
 }
 
 // ---------------------------------------------------------------- actions
@@ -295,6 +302,15 @@ async function beginHandling(id, quick = false) {
 async function handlingKickoff(kickoff) {
   await copyText(kickoff);
   toast('已在 Codex 新建对话并填好第一句，按回车开始（第一句也已复制）');
+}
+async function handlingPaste(text, client) {
+  toast(
+    (await copyText(text))
+      ? client === 'DSH'
+        ? '已复制提示词，请在DSH对应项目中粘贴并发送'
+        : `已复制首句并打开${client}，请新建对话粘贴并发送`
+      : '复制失败，请重新复制提示词',
+  );
 }
 
 const handlingField = (id, label) =>
@@ -320,12 +336,13 @@ function precheckOptions() {
   };
 }
 
-function syncPrecheck(current) {
+function syncPrecheck(current, daily = state.precheck_daily) {
   const label = $('#precheck-label');
-  const waiting = Boolean(current && current.waiting);
-  if (label && label.classList.contains('listening') !== waiting) {
-    label.textContent = waiting ? 'AI预研中' : '常驻预研';
-    label.classList.toggle('listening', waiting);
+  const active = Boolean(current && current.active);
+  const title = active ? 'AI预研中' : (daily || current) ? '预研已暂停' : '常驻预研';
+  if (label && label.textContent !== title) {
+    label.textContent = title;
+    label.classList.toggle('listening', active);
   }
   const line = $('#precheck-status');
   if (!line) return;
@@ -335,8 +352,8 @@ function syncPrecheck(current) {
   $('#precheck-start').hidden = !handlingChoices.pick.connection || Boolean(current);
   $('#precheck-options').disabled = Boolean(handlingChoices.daily || current);
   if (current) {
-    line.classList.toggle('listening', waiting);
-    line.textContent = waiting ? '正在监听' : current.last ? '最近监听 ' + date(current.last) : '等待连接';
+    line.classList.toggle('listening', active);
+    line.textContent = current.waiting ? '正在监听' : current.last ? '最近监听 ' + date(current.last) : '等待连接';
   }
 }
 
@@ -346,10 +363,12 @@ async function showPrecheck() {
   const c = p.connections.find((item) => item.id === opts.connection_id) ?? (p.daily ? null : p.connections[0]);
   const saved = c && c.id === opts.connection_id;
   handlingChoices = { ...p, precheck: true, pick: { connection: c ? c.id : '' },
-    folder: saved && c.driver === 'opencode' && opts.project, suggested: saved && opts.project.id };
+    folder: saved && ['opencode', 'antigravity'].includes(c.driver) && opts.project, suggested: saved && opts.project?.id };
   const focus = taskFocusLabels.map((f) => `<label><input type="checkbox" data-precheck-focus value="${f}" ${opts.focus.includes(f) ? 'checked' : ''}><span>${f}</span></label>`).join('');
   const ignore = p.schedules.map((s) => `<label class="check"><input type="checkbox" data-precheck-ignore value="${esc(s.id)}" ${opts.ignore_schedule?.includes(s.id) ? 'checked' : ''}>${esc(s.title)}</label>`).join('');
-  const schedule = p.daily ? `<div class="precheck-plan"><span>每个工作日 <b>${esc(p.at)}</b></span><span class="helper">${p.provider === 'codex' ? '在Codex确认' : 'OpenCode'}</span><button class="small" data-handle="precheck" data-op="disable">停用计划</button></div>` : '';
+  const schedule = p.daily
+    ? `<div class="precheck-plan"><span>每个工作日 <b>${esc(p.at)}</b></span><span class="helper">${p.provider === 'codex' ? '在Codex确认' : p.provider === 'antigravity' ? '在Antigravity确认' : 'OpenCode'}</span><button class="small" data-handle="precheck" data-op="disable">停用计划</button></div>`
+    : '';
   setModal(`<div class="precheck-heading"><h2>常驻预研</h2><span class="helper" id="precheck-status" role="status"></span>
     <button class="small" id="precheck-open" data-handle="precheck" data-op="open">${icon('open')}打开会话</button><button class="small quiet" id="precheck-stop" data-handle="precheck" data-op="stop">停止本次</button></div>
     <fieldset id="precheck-options">
@@ -367,7 +386,7 @@ async function showPrecheck() {
       <button data-handle="precheck" data-op="prompt" class="${c ? 'quiet' : 'primary'}" aria-label="复制提示词">${icon('copy')}${c ? '复制' : '复制提示词'}</button>
       <button data-action="close">关闭</button>
       <button id="precheck-start" class="primary" data-handle="precheck" data-op="start" disabled>启动预研</button></div>`);
-  syncPrecheck(p.status);
+  syncPrecheck(p.status, p.daily);
   $('#precheck-options').oninput = () => { if (!$('#handling-text').hidden) $('[data-handle="preview"]').click(); };
   $('#precheck-daily').onchange = async function () {
     const checked = this.checked;
@@ -379,26 +398,6 @@ async function showPrecheck() {
     handlingChoices.project = opts.project.id;
     restoreHandlingPick();
   } else if (c) await chooseHandlingConnection(c.id);
-}
-
-async function launchHandling(id, instructions) {
-  const project = handlingProject(), { pick } = handlingChoices;
-  const connection = handlingConnection(pick.connection);
-  handlingChoices = null;
-  handlingStarting.add(id);
-  let v;
-  try {
-    v = await rpc('handling_start', {
-      task_id: id, connection_id: pick.connection, cwd: project.cwd, project_name: project.name,
-      instructions, model: pick.model, effort: pick.effort,
-    });
-  } finally {
-    handlingStarting.delete(id);
-    await refreshState(true);
-  }
-  if (v.kickoff) await handlingKickoff(v.kickoff);
-  else if (connection.driver === 'opencode') toast('已在OpenCode发起处置');
-  else toast(`已开始，首轮结束后会提醒，再到${handlingClient(connection)}中继续`);
 }
 
 const handlingActions = {
@@ -419,14 +418,18 @@ const handlingActions = {
         if (!await copyText(v)) throw Error('复制失败，请点“预览提示词”手动复制');
         return toast('完整提示词已复制，请粘贴到本机Agent');
       }
-      if (op === 'open') return;
+      if (op === 'open') {
+        if (v && v.hint) toast(v.hint);
+        return;
+      }
       if (op !== 'start') {
-        if (op === 'disable' && handlingChoices.provider === 'codex') toast('已停止接收定时启动，请在Codex移除对应任务');
+        if (op === 'disable' && ['codex', 'antigravity'].includes(handlingChoices.provider))
+          toast(`已停止接收定时启动，请在${handlingClient({ driver: handlingChoices.provider })}移除对应任务`);
         return showPrecheck();
       }
       closeModal();
       if (v && v.kickoff) await handlingKickoff(v.kickoff);
-      else if (v && v.paste) toast(await copyText(v.paste) ? '已复制提示词，请在DSH对应项目中粘贴并发送' : '复制失败，请重新复制提示词');
+      else if (v && v.paste) await handlingPaste(v.paste, handlingClient(handlingConnection(options.connection_id)));
       else toast('已在OpenCode发起预研');
     }, { lockForm: true, label: op === 'start' ? '正在启动…' : '' });
   },
@@ -446,16 +449,34 @@ const handlingActions = {
     if (r && (r.thread_id || r.status === 'waiting')) {
       const v = await rpc('handling_open', { run_id: r.id });
       if (v && v.kickoff) await handlingKickoff(v.kickoff);
+      else if (v && v.paste) await handlingPaste(v.paste, handlingClient(r));
       else if (v && v.hint) toast(v.hint);
       return;
     }
-    return beginHandling(id, true);
+    return beginHandling(id);
   },
-  restart: (id) => beginHandling(id),
+  restart: beginHandling,
   async submit(id) {
     const instructions = $('#handling-instructions').value;
+    const project = handlingProject(), { pick } = handlingChoices;
+    const connection = handlingConnection(pick.connection);
     closeModal();
-    return launchHandling(id, instructions);
+    handlingChoices = null;
+    handlingStarting.add(id);
+    let v;
+    try {
+      v = await rpc('handling_start', {
+        task_id: id, connection_id: pick.connection, cwd: project.cwd, project_name: project.name,
+        instructions, model: pick.model, effort: pick.effort,
+      });
+    } finally {
+      handlingStarting.delete(id);
+      await refreshState(true);
+    }
+    if (v.kickoff) await handlingKickoff(v.kickoff);
+    else if (v.paste) await handlingPaste(v.paste, handlingClient(connection));
+    else if (connection.driver === 'opencode') toast('已在OpenCode发起处置');
+    else toast(`已开始，首轮结束后会提醒，再到${handlingClient(connection)}中继续`);
   },
 };
 document.addEventListener('click', async (e) => {

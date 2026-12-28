@@ -71,7 +71,8 @@ function connectionTypeChanged(clear = true) {
   if (!f) return;
   $('#connection-setup').hidden = true;
   connectionEditor.setup = null;
-  const api = f.querySelector('[data-ai-driver]').value === 'api';
+  const driver = f.querySelector('[data-ai-driver]').value,
+    api = driver === 'api';
   f.querySelector('[data-ai-local]').hidden = api;
   f.querySelector('[data-ai-api]').hidden = !api;
   if (clear) {
@@ -79,7 +80,7 @@ function connectionTypeChanged(clear = true) {
     connectionEditor.catalog = [];
     connectionEditor.request++;
     f.querySelector('[data-ai-path]').value = '';
-    if (f.querySelector('[data-ai-driver]').value === 'opencode') void detectConnection();
+    if (driver === 'opencode' || driver === 'antigravity') void detectConnection();
     renderConnectionModels();
   }
   void checkWorkspacePlugin();
@@ -279,7 +280,8 @@ async function saveConnectionEditor() {
   if (!editor || editor.saving) return;
   const connection = connectionDraft();
   if (!connection.name) throw Error('请输入连接名称');
-  if (connection.driver !== 'opencode' && !connection.models.length) throw Error('请至少勾选一个模型；可先刷新模型或手动添加');
+  if (!['opencode', 'antigravity'].includes(connection.driver) && !connection.models.length)
+    throw Error('请至少勾选一个模型；可先刷新模型或手动添加');
   if ((connection.driver === 'api' && !connection.base_url) || (['codex', 'dsh'].includes(connection.driver) && !connection.executable))
     throw Error('请填写连接地址或程序路径');
   editor.saving = true;

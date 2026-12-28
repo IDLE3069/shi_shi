@@ -127,6 +127,10 @@ pub async fn handle(ctx: &std::sync::Arc<crate::Ctx>, method: &str, p: Value) ->
             let saved = p["saved"].as_str().unwrap_or("").to_owned();
             crate::exec::blocking(move || Ok(connections::detect_opencode(&saved))).await
         }
+        "detect" if p["driver"] == "antigravity" => {
+            let saved = p["saved"].as_str().unwrap_or("").to_owned();
+            crate::exec::blocking(move || Ok(connections::detect_antigravity(&saved))).await
+        }
         "detect" if p["driver"] == "dsh" => {
             let saved = p["saved"].as_str().unwrap_or("").to_string();
             crate::exec::blocking(move || Ok(connections::detect_dsh(&saved))).await

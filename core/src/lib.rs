@@ -72,6 +72,11 @@ pub trait Host: Send + Sync {
         Ok(())
     }
 
+    /// Apply the user's launch-at-login preference to the host OS.
+    fn set_auto_start(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// The installation or isolated root the CLI's `--root` takes; by
     /// default the program directory, which is also the CLI's own default.
     fn install_root(&self) -> std::path::PathBuf {

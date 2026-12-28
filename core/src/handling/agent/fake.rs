@@ -16,6 +16,7 @@ pub struct Fake {
     pub composed: Mutex<Vec<(PathBuf, String)>>,
     pub projects_error: Mutex<bool>,
     pub opencode_desktop: Mutex<bool>,
+    pub antigravity_desktop: Mutex<bool>,
     /// A run blocks until released when set.
     pub hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
@@ -54,6 +55,9 @@ impl Backends for Backend {
     }
     fn opencode_desktop(&self) -> bool {
         *self.0.opencode_desktop.lock().unwrap()
+    }
+    fn antigravity_desktop(&self) -> bool {
+        *self.0.antigravity_desktop.lock().unwrap()
     }
     fn compose(&self, cwd: &Path, prompt: &str) -> Result<()> {
         self.0.composed.lock().unwrap().push((cwd.into(), prompt.into()));

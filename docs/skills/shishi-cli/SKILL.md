@@ -19,7 +19,7 @@ PowerShell 使用 `& '<安装目录>\shishi.exe' <命令>` 调用，并捕获输
 & '<安装目录>\shishi.exe' methods
 ```
 
-普通命令输出UTF-8 JSON，先检查`ok`，结果在`data`，失败原因在`error`。失败退出码为1；`--help`、`--version`和成功的`handling brief <处置ID>`、`precheck begin`、`precheck brief`、`precheck daily`输出文本。`handling brief`读取处置说明，并在存在`CODEX_THREAD_ID`时绑定当前Codex会话；失败仍返回JSON。事项列表按`limit`／`offset`分页，可用`focus`筛选待处理、处理中、被阻塞、延后处理；界面`#编号`可搜索，但修改时必须用返回的真实`id`。
+普通命令输出 UTF-8 JSON，先检查 `ok`，结果在 `data`，失败原因在 `error`。失败退出码为 1；`--help`、`--version` 输出文本。事项列表按 `limit`／`offset` 分页，可用 `focus` 筛选待处理、处理中、被阻塞、延后处理；界面 `#编号` 可搜索，但修改时必须用返回的真实 `id`。
 
 ## 等待事项
 
@@ -30,7 +30,7 @@ $r = & '<安装目录>\shishi.exe' wait --cursor review --include-existing --eve
 & '<安装目录>\shishi.exe' tasks section '<事项ID>' --key review --updated 123 --client-id review --input note.md | Out-String
 ```
 
-常驻预研按拾事下发的说明执行。用`tasks get`读取独立字段`ai_precheck`，仅在本次预研中用`precheck write <预研编号> <事项ID> --updated <最新版本> --client-id shishi-precheck --input note.md`提交预研结论。普通编辑保留预研，不把结论拼入`description`。
+常驻预研由主会话按下发的命令执行，保留`wait`中的`--precheck`及`--thread-id`。收到暂停指令后结束本轮。收到心跳提醒时，已在处理事项或监听就忽略，空闲时才沿用原游标继续。用`tasks get`读取独立字段`ai_precheck`，仅在本次预研中用`precheck write <预研编号> <事项ID> --updated <最新版本> --client-id shishi-precheck --input note.md`提交预研结论。普通编辑保留预研，不把结论拼入`description`。
 
 外层执行时限为120秒时用`--timeout 110`，允许持续挂起时可设为0。`has_more`为真时立即续读同一游标。可用`--ignore-schedule <定时规则ID>`排除自动定时任务。`--work-hours-only`在班外等待至超时或开班，`--stop-outside-work-hours`在处于或进入班外时立即返回`outside_work_hours: true`。`backend_stopping`为真时结束本次监听。`cursor_trimmed`为真时可能有历史缺口，可用新游标补读现有事项。只需编号和变更类型时加`--no-task-snapshot`。`tasks section`按`<!-- key:start -->`与`<!-- key:end -->`原位更新区块，保留其余人工正文，空文本删除该区块。
 
